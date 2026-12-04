@@ -7,7 +7,7 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = AnyDeskHelper
 
-AnyDeskHelper_FILES = Tweak.xm
+AnyDeskHelper_FILES = Tweak.mm
 AnyDeskHelper_CFLAGS = -fobjc-arc -Wall -Wno-unused-function
 AnyDeskHelper_FRAMEWORKS = UIKit Foundation CoreGraphics QuartzCore
 

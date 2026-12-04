@@ -1187,11 +1187,35 @@ static void ADHAttachFloatingPanelIfNeeded(void) {
     [win bringSubviewToFront:gPanelView];
 }
 
-// Giữ thanh nổi luôn nằm trên cùng & tự căn mép khi AnyDesk xoay ngang/dọc
-%hook UIWindow
+// ============================================================================
+// 7. PURE OBJC RUNTIME SWIZZLING (ZERO CydiaSubstrate / libsubstrate DEPENDENCY)
+//    Đảm bảo dyld load 100% trên mọi biến thể Dopamine RootHide / Bootstrap / TrollFools
+// ============================================================================
 
-- (void)makeKeyAndVisible {
-    %orig;
+static void ADHSwizzle(Class cls, SEL origSel, SEL swizSel) {
+    if (!cls) return;
+    Method origMethod = class_getInstanceMethod(cls, origSel);
+    Method swizMethod = class_getInstanceMethod(cls, swizSel);
+    if (!swizMethod) return;
+    if (class_addMethod(cls, origSel, method_getImplementation(swizMethod), method_getTypeEncoding(swizMethod))) {
+        if (origMethod) {
+            class_replaceMethod(cls, swizSel, method_getImplementation(origMethod), method_getTypeEncoding(origMethod));
+        }
+    } else if (origMethod) {
+        method_exchangeImplementations(origMethod, swizMethod);
+    }
+}
+
+@interface UIWindow (ADHOverlay)
+- (void)adh_makeKeyAndVisible;
+- (void)adh_didAddSubview:(UIView *)subview;
+- (void)adh_layoutSubviews;
+@end
+
+@implementation UIWindow (ADHOverlay)
+
+- (void)adh_makeKeyAndVisible {
+    [self adh_makeKeyAndVisible];
     if (self.windowLevel == UIWindowLevelNormal) {
         dispatch_async(dispatch_get_main_queue(), ^{
             ADHAttachFloatingPanelIfNeeded();
@@ -1199,90 +1223,124 @@ static void ADHAttachFloatingPanelIfNeeded(void) {
     }
 }
 
-- (void)didAddSubview:(UIView *)subview {
-    %orig;
+- (void)adh_didAddSubview:(UIView *)subview {
+    [self adh_didAddSubview:subview];
     if (gPanelView && gPanelView.superview == self && subview != gPanelView) {
         [self bringSubviewToFront:gPanelView];
     }
 }
 
-- (void)layoutSubviews {
-    %orig;
+- (void)adh_layoutSubviews {
+    [self adh_layoutSubviews];
     if (gPanelView && gPanelView.superview == self) {
         ADHSnapPanelInWindow(self, !gPanelPositioned);
         [self bringSubviewToFront:gPanelView];
     }
 }
 
-%end
+@end
 
-// Hook nhẹ UIResponder để tự động ghi nhận responder thực sự nhận bàn phím cứng của AnyDesk
-%hook UIResponder
+@interface UIViewController (ADHOverlay)
+- (void)adh_viewDidAppear:(BOOL)animated;
+@end
 
-- (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+@implementation UIViewController (ADHOverlay)
+
+- (void)adh_viewDidAppear:(BOOL)animated {
+    [self adh_viewDidAppear:animated];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ADHAttachFloatingPanelIfNeeded();
+    });
+}
+
+@end
+
+@interface UIResponder (ADHInputCapture)
+- (void)adh_pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event;
+@end
+
+@implementation UIResponder (ADHInputCapture)
+
+- (void)adh_pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
     if (![event isKindOfClass:[ADHPressesEventProxy class]]) {
         [ADInputBridge shared].capturedInputResponder = self;
     }
-    %orig;
+    [self adh_pressesBegan:presses withEvent:event];
 }
 
-%end
+@end
 
-// Hook nhẹ UIPanGestureRecognizer để ghi nhận ngay 2-finger scroll gesture khi AnyDesk đăng ký
-%hook UIPanGestureRecognizer
+@interface UIPanGestureRecognizer (ADHScrollCapture)
+- (void)adh_setMinimumNumberOfTouches:(NSUInteger)minTouches;
+@end
 
-- (void)setMinimumNumberOfTouches:(NSUInteger)minTouches {
-    %orig;
+@implementation UIPanGestureRecognizer (ADHScrollCapture)
+
+- (void)adh_setMinimumNumberOfTouches:(NSUInteger)minTouches {
+    [self adh_setMinimumNumberOfTouches:minTouches];
     if (minTouches == 2 && ![self.view isKindOfClass:[UIScrollView class]]) {
         [ADInputBridge shared].capturedScrollPan = self;
         ADHLog(@"[HOOK] Captured 2-finger UIPanGestureRecognizer on %@", NSStringFromClass([self.view class]));
     }
 }
 
-%end
+@end
 
-// ============================================================================
-// 7. CONSTRUCTOR (PROCESS GUARD + AUTO ATTACH)
-// ============================================================================
+static NSTimer *gAttachWatchdogTimer = nil;
 
-%ctor {
-    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
-    NSString *procName = NSProcessInfo.processInfo.processName ?: @"";
+static void ADHStartWatchdogTimer(void) {
+    if (gAttachWatchdogTimer) return;
+    gAttachWatchdogTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
+        if (!gPanelView || !gPanelView.window || gPanelView.hidden) {
+            ADHAttachFloatingPanelIfNeeded();
+        } else if (gPanelView.superview) {
+            [gPanelView.superview bringSubviewToFront:gPanelView];
+        }
+    }];
+}
 
-    BOOL isAnyDesk =
-        [bundleID.lowercaseString containsString:@"anydesk"] ||
-        [procName.lowercaseString containsString:@"anydesk"];
+__attribute__((constructor))
+static void ADHConstructor(void) {
+    @autoreleasepool {
+        NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
+        NSString *procName = NSProcessInfo.processInfo.processName ?: @"";
 
-    if (!isAnyDesk) {
-        return;
-    }
+        BOOL isAnyDesk =
+            [bundleID.lowercaseString containsString:@"anydesk"] ||
+            [procName.lowercaseString containsString:@"anydesk"];
 
-    ADHLog(@"[CTOR] AnyDeskHelper loaded in bundle=%@ process=%@ pid=%d",
-           bundleID, procName, NSProcessInfo.processInfo.processIdentifier);
+        if (!isAnyDesk) {
+            return;
+        }
 
-    %init;
+        ADHLog(@"[CTOR] AnyDeskHelper (zero-substrate) loaded in bundle=%@ process=%@ pid=%d",
+               bundleID, procName, NSProcessInfo.processInfo.processIdentifier);
 
-    void (^attachSoon)(void) = ^{
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        ADHSwizzle([UIWindow class], @selector(makeKeyAndVisible), @selector(adh_makeKeyAndVisible));
+        ADHSwizzle([UIWindow class], @selector(didAddSubview:), @selector(adh_didAddSubview:));
+        ADHSwizzle([UIWindow class], @selector(layoutSubviews), @selector(adh_layoutSubviews));
+        ADHSwizzle([UIViewController class], @selector(viewDidAppear:), @selector(adh_viewDidAppear:));
+        ADHSwizzle([UIResponder class], @selector(pressesBegan:withEvent:), @selector(adh_pressesBegan:withEvent:));
+        ADHSwizzle([UIPanGestureRecognizer class], @selector(setMinimumNumberOfTouches:), @selector(adh_setMinimumNumberOfTouches:));
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            ADHStartWatchdogTimer();
             ADHAttachFloatingPanelIfNeeded();
         });
-    };
 
-    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
-                                                      object:nil
-                                                       queue:[NSOperationQueue mainQueue]
-                                                  usingBlock:^(NSNotification * _Nonnull note) {
-        attachSoon();
-    }];
+        [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                          object:nil
+                                                           queue:[NSOperationQueue mainQueue]
+                                                      usingBlock:^(NSNotification * _Nonnull note) {
+            ADHStartWatchdogTimer();
+            ADHAttachFloatingPanelIfNeeded();
+        }];
 
-    [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeKeyNotification
-                                                      object:nil
-                                                       queue:[NSOperationQueue mainQueue]
-                                                  usingBlock:^(NSNotification * _Nonnull note) {
-        attachSoon();
-    }];
-
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        ADHAttachFloatingPanelIfNeeded();
-    });
+        [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeKeyNotification
+                                                          object:nil
+                                                           queue:[NSOperationQueue mainQueue]
+                                                      usingBlock:^(NSNotification * _Nonnull note) {
+            ADHAttachFloatingPanelIfNeeded();
+        }];
+    }
 }

@@ -30,7 +30,13 @@ jobs:
           mkdir -p dist
           cp packages/*.deb dist/
           DYLIB_PATH=$(find .theos/obj -name "AnyDeskHelper.dylib" | head -n 1)
-          if [ -n "$DYLIB_PATH" ]; then cp "$DYLIB_PATH" dist/AnyDeskHelper-roothide.dylib; fi
+          if [ -n "$DYLIB_PATH" ]; then
+            cp "$DYLIB_PATH" dist/AnyDeskHelper-roothide.dylib
+            echo "=== otool -L ==="
+            otool -L "$DYLIB_PATH"
+          fi
+          echo "=== dpkg-deb -c ==="
+          dpkg-deb -c dist/*.deb
           ls -lh dist/
 
       - name: Upload .deb and .dylib artifacts
