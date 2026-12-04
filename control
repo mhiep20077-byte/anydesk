@@ -6,4 +6,4 @@ Description: Floating control bar for AnyDesk iOS with mouse-wheel scroll (tap &
 Maintainer: Operator
 Author: Operator
 Section: Tweaks
-Depends: ellekit | mobilesubstrate
+Depends: firmware (>= 14.0)
