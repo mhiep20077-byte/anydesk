@@ -25,7 +25,7 @@ static NSString *const kADCustomScrollSelector = @""; // e.g. @"sendMouseWheel:"
 static NSString *const kADCustomKeySelector    = @""; // e.g. @"sendKeyCode:modifiers:pressed:"
 
 // Cấu hình cuộn chuột
-static const CGFloat kADScrollStepPixels     = 42.0;  // Độ lớn mỗi nấc cuộn (px)
+static const CGFloat kADScrollStepPixels     = 90.0;  // Độ lớn mỗi nấc cuộn (px)
 static const NSTimeInterval kADScrollTickSec = 0.085; // Chu kỳ lặp khi nhấn giữ (~12 ticks/s)
 
 // NSUserDefaults keys
@@ -173,6 +173,8 @@ static NSUInteger gADScrollOverrideTouches = 2;
 @property (nonatomic, weak) UIResponder *capturedInputResponder;
 @property (nonatomic, weak) UIPanGestureRecognizer *capturedScrollPan;
 @property (nonatomic, weak) UIViewController *activeRemoteVC;
+@property (nonatomic, weak) id capturedKeyboardHelper;
+@property (nonatomic, assign) void *capturedDrawingArea;
 @property (nonatomic, weak) UIPanGestureRecognizer *activeHoldGesture;
 @property (nonatomic, assign) CGPoint activeHoldTranslation;
 @property (nonatomic, strong) ADHScrollPanProxy *activeHoldProxy;
@@ -183,6 +185,8 @@ static NSUInteger gADScrollOverrideTouches = 2;
 + (instancetype)shared;
 - (UIWindow *)anyDeskMainWindow;
 - (UIViewController *)findRemoteDeskRenderVC;
+- (id)findKeyboardHelperOnVC:(UIViewController *)remoteVC;
+- (void *)findDrawingAreaOnVC:(UIViewController *)remoteVC;
 - (UIView *)findRemoteCanvasView;
 - (UIPanGestureRecognizer *)findAnyDeskScrollGestureOnVC:(UIViewController *)remoteVC outView:(UIView * _Nullable * _Nullable)outView;
 - (UIPanGestureRecognizer *)findTwoFingerPanGestureOnCanvas:(UIView * _Nullable * _Nullable)outView;
@@ -272,23 +276,73 @@ static NSUInteger gADScrollOverrideTouches = 2;
     return nil;
 }
 
+- (id)findKeyboardHelperOnVC:(UIViewController *)remoteVC {
+    if (self.capturedKeyboardHelper) return self.capturedKeyboardHelper;
+    if (!remoteVC) return nil;
+    Class kbCls = NSClassFromString(@"KeyboardHelper");
+    if (!kbCls) return nil;
+
+    Class cls = [remoteVC class];
+    while (cls && cls != [UIViewController class]) {
+        unsigned int count = 0;
+        Ivar *ivars = class_copyIvarList(cls, &count);
+        if (ivars) {
+            for (unsigned int i = 0; i < count; i++) {
+                const char *type = ivar_getTypeEncoding(ivars[i]) ?: "";
+                if (type[0] == '@') {
+                    id val = object_getIvar(remoteVC, ivars[i]);
+                    if (val && [val isKindOfClass:kbCls]) {
+                        self.capturedKeyboardHelper = val;
+                        free(ivars);
+                        return val;
+                    }
+                }
+            }
+            free(ivars);
+        }
+        cls = class_getSuperclass(cls);
+    }
+    return nil;
+}
+
+- (void *)findDrawingAreaOnVC:(UIViewController *)remoteVC {
+    if (self.capturedDrawingArea != NULL) return self.capturedDrawingArea;
+    if (!remoteVC) return NULL;
+
+    Class cls = [remoteVC class];
+    while (cls && cls != [UIViewController class]) {
+        unsigned int count = 0;
+        Ivar *ivars = class_copyIvarList(cls, &count);
+        if (ivars) {
+            for (unsigned int i = 0; i < count; i++) {
+                const char *name = ivar_getName(ivars[i]) ?: "";
+                const char *type = ivar_getTypeEncoding(ivars[i]) ?: "";
+                NSString *lowName = [[NSString stringWithUTF8String:name] lowercaseString];
+                if (type[0] == '^' && ([lowName containsString:@"drawing"] || [lowName containsString:@"render"] || [lowName containsString:@"area"])) {
+                    ptrdiff_t offset = ivar_getOffset(ivars[i]);
+                    void *ptr = *(void * const *)((const uint8_t *)(__bridge const void *)remoteVC + offset);
+                    if (ptr != NULL) {
+                        self.capturedDrawingArea = ptr;
+                        free(ivars);
+                        return ptr;
+                    }
+                }
+            }
+            free(ivars);
+        }
+        cls = class_getSuperclass(cls);
+    }
+    return NULL;
+}
+
 - (UIPanGestureRecognizer *)findAnyDeskScrollGestureOnVC:(UIViewController *)remoteVC outView:(UIView **)outView {
     if (!remoteVC) return nil;
 
-    // 1. Ưu tiên lấy đúng property -[RemoteDeskRenderViewController scrollRecognizer]
-    SEL scrollRecSel = NSSelectorFromString(@"scrollRecognizer");
-    if ([remoteVC respondsToSelector:scrollRecSel]) {
-        id rec = ((id (*)(id, SEL))objc_msgSend)(remoteVC, scrollRecSel);
-        if ([rec isKindOfClass:[UIPanGestureRecognizer class]]) {
-            UIPanGestureRecognizer *pan = (UIPanGestureRecognizer *)rec;
-            if (outView) *outView = pan.view ?: remoteVC.view;
-            return pan;
-        }
-    }
-
-    // 2. Quét ControlsView / subviews tìm đúng UIPanGestureRecognizer có action handleScroll:
+    // 1. Quét ControlsView tìm đúng UIPanGestureRecognizer đang enabled và trỏ vào handleScroll:
+    //    (Trên iPhone ưu tiên gesture min=3 hoặc gesture enabled của handleScroll:)
     NSMutableArray<UIView *> *allViews = [NSMutableArray array];
     [self collectViewsIn:remoteVC.view into:allViews];
+    UIPanGestureRecognizer *threeFingerMatch = nil;
     UIPanGestureRecognizer *enabledMatch = nil;
     UIPanGestureRecognizer *anyMatch = nil;
 
@@ -298,9 +352,30 @@ static NSUInteger gADScrollOverrideTouches = 2;
             NSArray<NSDictionary *> *targets = [self extractTargetsFromGesture:gr];
             for (NSDictionary *d in targets) {
                 if ([d[@"action"] isEqualToString:@"handleScroll:"]) {
-                    if (gr.enabled && !enabledMatch) enabledMatch = (UIPanGestureRecognizer *)gr;
-                    if (!anyMatch) anyMatch = (UIPanGestureRecognizer *)gr;
+                    UIPanGestureRecognizer *pan = (UIPanGestureRecognizer *)gr;
+                    if (pan.enabled && pan.minimumNumberOfTouches == 3 && !threeFingerMatch) {
+                        threeFingerMatch = pan;
+                    }
+                    if (pan.enabled && !enabledMatch) enabledMatch = pan;
+                    if (!anyMatch) anyMatch = pan;
                 }
+            }
+        }
+    }
+
+    if (threeFingerMatch) {
+        if (outView) *outView = threeFingerMatch.view ?: remoteVC.view;
+        return threeFingerMatch;
+    }
+
+    SEL scrollRecSel = NSSelectorFromString(@"scrollRecognizer");
+    if ([remoteVC respondsToSelector:scrollRecSel]) {
+        id rec = ((id (*)(id, SEL))objc_msgSend)(remoteVC, scrollRecSel);
+        if ([rec isKindOfClass:[UIPanGestureRecognizer class]]) {
+            UIPanGestureRecognizer *pan = (UIPanGestureRecognizer *)rec;
+            if (pan.enabled) {
+                if (outView) *outView = pan.view ?: remoteVC.view;
+                return pan;
             }
         }
     }
@@ -724,7 +799,54 @@ static NSUInteger gADScrollOverrideTouches = 2;
         }
     }
 
-    // Tier 2 (CHÍNH THỨC CHO ANYDESK): Gọi thẳng -[RemoteDeskRenderViewController keyEvent:(UIKeyCommand *)]
+    // Tier 1B (CHÍNH THỨC C++ CORE ANYDESK): Gọi thẳng KeyboardHelper.injectKeyCode:onDrawingArea:isUp:
+    // Đi thẳng xuống DeskRT C++ engine, bỏ qua hoàn toàn giới hạn UIKit FirstResponder trên iPhone!
+    id kbHelper = [self findKeyboardHelperOnVC:remoteVC];
+    void *drawingArea = [self findDrawingAreaOnVC:remoteVC];
+    SEL mapSel = NSSelectorFromString(@"mappedKeyCodeFrom:");
+    SEL injectSel = NSSelectorFromString(@"injectKeyCode:onDrawingArea:isUp:");
+    if (kbHelper && drawingArea != NULL &&
+        [kbHelper respondsToSelector:mapSel] &&
+        [kbHelper respondsToSelector:injectSel]) {
+        int mappedMain = ((int (*)(id, SEL, NSInteger))objc_msgSend)(kbHelper, mapSel, (NSInteger)keyCode);
+        int mappedMod = 0;
+        if (modifiers & UIKeyModifierControl) {
+            mappedMod = ((int (*)(id, SEL, NSInteger))objc_msgSend)(kbHelper, mapSel, (NSInteger)UIKeyboardHIDUsageKeyboardLeftControl);
+        } else if (modifiers & UIKeyModifierCommand) {
+            mappedMod = ((int (*)(id, SEL, NSInteger))objc_msgSend)(kbHelper, mapSel, (NSInteger)UIKeyboardHIDUsageKeyboardLeftGUI);
+        } else if (modifiers & UIKeyModifierShift) {
+            mappedMod = ((int (*)(id, SEL, NSInteger))objc_msgSend)(kbHelper, mapSel, (NSInteger)UIKeyboardHIDUsageKeyboardLeftShift);
+        } else if (modifiers & UIKeyModifierAlternate) {
+            mappedMod = ((int (*)(id, SEL, NSInteger))objc_msgSend)(kbHelper, mapSel, (NSInteger)UIKeyboardHIDUsageKeyboardLeftAlt);
+        }
+
+        if (mappedMain != 0) {
+            @try {
+                if (mappedMod != 0) {
+                    ((void (*)(id, SEL, int, void *, BOOL))objc_msgSend)(kbHelper, injectSel, mappedMod, drawingArea, NO);
+                }
+                ((void (*)(id, SEL, int, void *, BOOL))objc_msgSend)(kbHelper, injectSel, mappedMain, drawingArea, NO);
+
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.04 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    @try {
+                        ((void (*)(id, SEL, int, void *, BOOL))objc_msgSend)(kbHelper, injectSel, mappedMain, drawingArea, YES);
+                        if (mappedMod != 0) {
+                            ((void (*)(id, SEL, int, void *, BOOL))objc_msgSend)(kbHelper, injectSel, mappedMod, drawingArea, YES);
+                        }
+                    } @catch (NSException *ex) {
+                        ADHLog(@"[WARN] injectKeyCode UP exception: %@", ex.reason);
+                    }
+                    if (completion) completion(YES, @"KBHelper");
+                });
+                ADHLog(@"[KEY] KeyboardHelper.injectKeyCode mod=%d key=%d area=%p", mappedMod, mappedMain, drawingArea);
+                return;
+            } @catch (NSException *ex) {
+                ADHLog(@"[WARN] KeyboardHelper.injectKeyCode exception: %@", ex.reason);
+            }
+        }
+    }
+
+    // Tier 2: Gọi thẳng -[RemoteDeskRenderViewController keyEvent:(UIKeyCommand *)]
     // (đúng kiến trúc KeyboardInputDetector -> keyEvent: của AnyDesk!)
     SEL keyEventSel = NSSelectorFromString(@"keyEvent:");
     if (!self.usePressesKeyMode && remoteVC && [remoteVC respondsToSelector:keyEventSel] && input.length > 0) {
@@ -830,103 +952,83 @@ static NSUInteger gADScrollOverrideTouches = 2;
 }
 
 - (NSString *)dumpRuntimeHierarchy {
-    NSMutableString *out = [NSMutableString stringWithString:@"===== [AnyDeskHelper v1.0.2 Inspector] =====\n"];
+    NSMutableString *out = [NSMutableString stringWithString:@"===== [AnyDeskHelper v1.0.4 Inspector] =====\n"];
     UIWindow *mainWin = [self anyDeskMainWindow];
     UIViewController *topVC = [self topViewControllerFrom:mainWin.rootViewController];
-    UIView *canvas = [self findRemoteCanvasView];
-    UIResponder *fr = [self findFirstResponderInView:mainWin];
+    UIViewController *remoteVC = [self findRemoteDeskRenderVC];
+    id kbHelper = [self findKeyboardHelperOnVC:remoteVC];
+    void *drawingArea = [self findDrawingAreaOnVC:remoteVC];
 
-    [out appendFormat:@"BundleID : %@\n", NSBundle.mainBundle.bundleIdentifier];
-    [out appendFormat:@"MainWin  : %@ (%@)\n", NSStringFromClass([mainWin class]), NSStringFromCGRect(mainWin.bounds)];
-    [out appendFormat:@"RootVC   : %@\n", NSStringFromClass([mainWin.rootViewController class])];
-    [out appendFormat:@"TopVC    : %@\n", NSStringFromClass([topVC class])];
-    [out appendFormat:@"FirstResp: %@\n", NSStringFromClass([fr class])];
-    [out appendFormat:@"Canvas   : %@ (layer=%@)\n", NSStringFromClass([canvas class]), NSStringFromClass([canvas.layer class])];
+    [out appendFormat:@"BundleID    : %@\n", NSBundle.mainBundle.bundleIdentifier];
+    [out appendFormat:@"TopVC       : %@\n", NSStringFromClass([topVC class])];
+    [out appendFormat:@"RemoteVC    : %@\n", remoteVC ? NSStringFromClass([remoteVC class]) : @"(nil)"];
+    [out appendFormat:@"KBHelper    : %@\n", kbHelper ? [NSString stringWithFormat:@"%@ (%p)", NSStringFromClass([kbHelper class]), kbHelper] : @"(nil)"];
+    [out appendFormat:@"DrawingArea : %p\n", drawingArea];
 
-    // Dump all gestures on ALL views in mainWin
-    [out appendString:@"\n--- All Gestures in MainWindow ---\n"];
-    NSMutableArray<UIView *> *allViews = [NSMutableArray array];
-    NSMutableSet<NSString *> *dumpedCls = [NSMutableSet set];
-    NSMutableArray<Class> *gestureTargetClasses = [NSMutableArray array];
-    [self collectViewsIn:mainWin into:allViews];
-    for (UIView *v in allViews) {
-        for (UIGestureRecognizer *gr in v.gestureRecognizers) {
-            NSArray<NSDictionary *> *targets = [self extractTargetsFromGesture:gr];
-            NSMutableArray<NSString *> *tDesc = [NSMutableArray array];
-            for (NSDictionary *d in targets) {
-                Class tCls = [d[@"target"] class];
-                if (tCls && ![gestureTargetClasses containsObject:tCls]) [gestureTargetClasses addObject:tCls];
-                [tDesc addObject:[NSString stringWithFormat:@"%@.%@", NSStringFromClass(tCls), d[@"action"]]];
-            }
-            NSString *extra = @"";
-            if ([gr isKindOfClass:[UIPanGestureRecognizer class]]) {
-                UIPanGestureRecognizer *p = (UIPanGestureRecognizer *)gr;
-                extra = [NSString stringWithFormat:@" [min=%lu max=%lu]",
-                         (unsigned long)p.minimumNumberOfTouches, (unsigned long)p.maximumNumberOfTouches];
-            }
-            [out appendFormat:@"  %@ on %@%@ -> [%@]\n",
-             NSStringFromClass([gr class]), NSStringFromClass([v class]), extra, [tDesc componentsJoinedByString:@", "]];
-        }
-    }
-
-    // Dump UIKeyCommands in responder chain
-    [out appendString:@"\n--- UIKeyCommands in Responder Chain ---\n"];
-    for (UIResponder *r in [self buildResponderChain]) {
-        NSArray<UIKeyCommand *> *cmds = r.keyCommands;
-        if (cmds.count > 0) {
-            [out appendFormat:@"  %@ (%lu cmds):", NSStringFromClass([r class]), (unsigned long)cmds.count];
-            for (UIKeyCommand *c in cmds) {
-                [out appendFormat:@" [in='%@' mod=0x%lx sel=%@]", c.input, (unsigned long)c.modifierFlags, NSStringFromSelector(c.action)];
-            }
-            [out appendString:@"\n"];
-        }
-    }
-
-    // Dump methods of active TopVC, Canvas, FirstResponder, and Gesture Targets
-    [out appendString:@"\n--- Active Object & Gesture Target Methods ---\n"];
-    for (id obj in @[topVC ?: [NSNull null], canvas ?: [NSNull null], fr ?: [NSNull null]]) {
-        if (obj == [NSNull null]) continue;
-        NSString *cn = NSStringFromClass([obj class]);
-        if ([dumpedCls containsObject:cn]) continue;
-        [dumpedCls addObject:cn];
-        [self appendMethodsOfClass:[obj class] into:out limit:80];
-    }
-    for (Class tCls in gestureTargetClasses) {
-        NSString *cn = NSStringFromClass(tCls);
-        if ([dumpedCls containsObject:cn]) continue;
-        if ([cn hasPrefix:@"UI"] || [cn hasPrefix:@"_UI"]) continue;
-        [dumpedCls addObject:cn];
-        [self appendMethodsOfClass:tCls into:out limit:80];
-    }
-
-    // Scan loaded ObjC classes belonging to AnyDesk image matching input/session/scroll/key keywords
-    [out appendString:@"\n--- AnyDesk Binary ObjC Input/Session Classes & Methods ---\n"];
-    unsigned int clsCount = 0;
-    Class *classes = objc_copyClassList(&clsCount);
-    const char *mainExec = NSBundle.mainBundle.executablePath.UTF8String;
-    int shown = 0;
-    if (classes && mainExec) {
-        for (unsigned int i = 0; i < clsCount && shown < 50; i++) {
-            const char *img = class_getImageName(classes[i]);
-            if (!img || strcmp(img, mainExec) != 0) continue;
-            NSString *name = [NSString stringWithUTF8String:class_getName(classes[i])];
-            NSString *low = name.lowercaseString;
-            if ([low containsString:@"input"] || [low containsString:@"key"] ||
-                [low containsString:@"mouse"] || [low containsString:@"scroll"] ||
-                [low containsString:@"wheel"] || [low containsString:@"canvas"] ||
-                [low containsString:@"session"] || [low containsString:@"touch"] ||
-                [low containsString:@"remote"] || [low containsString:@"gesture"] ||
-                [low containsString:@"desk"]) {
-                [out appendFormat:@"* %@\n", name];
-                if (![dumpedCls containsObject:name] && shown < 18) {
-                    [dumpedCls addObject:name];
-                    [self appendMethodsOfClass:classes[i] into:out limit:35];
+    // Dump ALL ivars of RemoteDeskRenderViewController
+    if (remoteVC) {
+        [out appendString:@"\n--- Ivars of RemoteDeskRenderViewController ---\n"];
+        unsigned int ivCount = 0;
+        Ivar *ivars = class_copyIvarList([remoteVC class], &ivCount);
+        if (ivars) {
+            for (unsigned int i = 0; i < ivCount; i++) {
+                const char *n = ivar_getName(ivars[i]) ?: "";
+                const char *t = ivar_getTypeEncoding(ivars[i]) ?: "";
+                NSString *extra = @"";
+                if (t[0] == '@') {
+                    id val = object_getIvar(remoteVC, ivars[i]);
+                    extra = val ? [NSString stringWithFormat:@" = %@", NSStringFromClass([val class])] : @" = nil";
+                } else if (t[0] == '^') {
+                    ptrdiff_t off = ivar_getOffset(ivars[i]);
+                    void *p = *(void * const *)((const uint8_t *)(__bridge const void *)remoteVC + off);
+                    extra = [NSString stringWithFormat:@" = %p", p];
                 }
-                shown++;
+                [out appendFormat:@"  %s [%s]%@\n", n, t, extra];
+            }
+            free(ivars);
+        }
+
+        // Dump scroll/mouse/wheel/key/input/touch/pan/gesture methods across ALL 346 methods of RemoteDeskRenderViewController!
+        [out appendString:@"\n--- Filtered Input/Scroll/Mouse/Key Methods of RemoteDeskRenderViewController ---\n"];
+        unsigned int mCount = 0;
+        Method *methods = class_copyMethodList([remoteVC class], &mCount);
+        if (methods) {
+            for (unsigned int i = 0; i < mCount; i++) {
+                const char *selName = sel_getName(method_getName(methods[i]));
+                const char *enc = method_getTypeEncoding(methods[i]) ?: "";
+                NSString *low = [[NSString stringWithUTF8String:selName] lowercaseString];
+                if ([low containsString:@"scroll"] || [low containsString:@"wheel"] ||
+                    [low containsString:@"mouse"] || [low containsString:@"key"] ||
+                    [low containsString:@"input"] || [low containsString:@"pan"] ||
+                    [low containsString:@"touch"] || [low containsString:@"draw"] ||
+                    [low containsString:@"render"] || [low containsString:@"inject"] ||
+                    [low containsString:@"button"] || [low containsString:@"press"] ||
+                    [low containsString:@"send"] || [low containsString:@"gesture"] ||
+                    [low containsString:@"frontend"] || [low containsString:@"helper"]) {
+                    [out appendFormat:@"  - %s [%s]\n", selName, enc];
+                }
+            }
+            free(methods);
+        }
+
+        // Dump exact state of handleScroll: gestures on ControlsView
+        [out appendString:@"\n--- handleScroll: Gestures Detail ---\n"];
+        NSMutableArray<UIView *> *allViews = [NSMutableArray array];
+        [self collectViewsIn:remoteVC.view into:allViews];
+        for (UIView *v in allViews) {
+            for (UIGestureRecognizer *gr in v.gestureRecognizers) {
+                if (![gr isKindOfClass:[UIPanGestureRecognizer class]]) continue;
+                UIPanGestureRecognizer *pan = (UIPanGestureRecognizer *)gr;
+                NSArray<NSDictionary *> *targets = [self extractTargetsFromGesture:gr];
+                NSMutableArray<NSString *> *acts = [NSMutableArray array];
+                for (NSDictionary *d in targets) [acts addObject:d[@"action"]];
+                [out appendFormat:@"  %p on %@ enabled=%d min=%lu max=%lu scrollMask=%ld acts=[%@]\n",
+                 pan, NSStringFromClass([v class]), pan.enabled,
+                 (unsigned long)pan.minimumNumberOfTouches, (unsigned long)pan.maximumNumberOfTouches,
+                 (long)pan.allowedScrollTypesMask, [acts componentsJoinedByString:@","]];
             }
         }
     }
-    if (classes) free(classes);
 
     [out appendString:@"=============================================\n"];
     ADHLog(@"%@", out);
@@ -1178,7 +1280,8 @@ static NSUInteger gADScrollOverrideTouches = 2;
     [self.haptic impactOccurred];
     __weak typeof(self) weakSelf = self;
     [[ADInputBridge shared] sendShortcutKeyCode:code input:ch modifiers:mods completion:^(BOOL handled, NSString *route) {
-        [weakSelf showFeedbackText:handled ? label : @"No target"];
+        NSString *msg = handled ? [NSString stringWithFormat:@"%@ (%@)", label, route] : @"No target";
+        [weakSelf showFeedbackText:msg];
     }];
 }
 
@@ -1523,6 +1626,43 @@ static void ADHSwizzle(Class cls, SEL origSel, SEL swizSel) {
 
 @end
 
+// Hook runtime vào RemoteDeskRenderViewController & KeyboardHelper để bắt drawingArea + KeyboardHelper!
+static void (*gOrigInstallRenderView)(id, SEL, void *) = NULL;
+static void ADH_installRenderView(id self, SEL _cmd, void *area) {
+    if (area != NULL) {
+        [ADInputBridge shared].capturedDrawingArea = area;
+        [ADInputBridge shared].activeRemoteVC = (UIViewController *)self;
+        ADHLog(@"[HOOK] Captured drawingArea=%p from RemoteDeskRenderViewController.installRenderView:", area);
+    }
+    if (gOrigInstallRenderView) gOrigInstallRenderView(self, _cmd, area);
+}
+
+static void (*gOrigInjectKeyCode)(id, SEL, int, void *, BOOL) = NULL;
+static void ADH_injectKeyCode(id self, SEL _cmd, int code, void *area, BOOL isUp) {
+    [ADInputBridge shared].capturedKeyboardHelper = self;
+    if (area != NULL) [ADInputBridge shared].capturedDrawingArea = area;
+    if (gOrigInjectKeyCode) gOrigInjectKeyCode(self, _cmd, code, area, isUp);
+}
+
+static void ADHInstallAnyDeskClassHooks(void) {
+    Class remoteCls = NSClassFromString(@"RemoteDeskRenderViewController");
+    if (remoteCls) {
+        SEL sel = NSSelectorFromString(@"installRenderView:");
+        Method m = class_getInstanceMethod(remoteCls, sel);
+        if (m && !gOrigInstallRenderView) {
+            gOrigInstallRenderView = (void (*)(id, SEL, void *))method_setImplementation(m, (IMP)ADH_installRenderView);
+        }
+    }
+    Class kbCls = NSClassFromString(@"KeyboardHelper");
+    if (kbCls) {
+        SEL sel = NSSelectorFromString(@"injectKeyCode:onDrawingArea:isUp:");
+        Method m = class_getInstanceMethod(kbCls, sel);
+        if (m && !gOrigInjectKeyCode) {
+            gOrigInjectKeyCode = (void (*)(id, SEL, int, void *, BOOL))method_setImplementation(m, (IMP)ADH_injectKeyCode);
+        }
+    }
+}
+
 static NSTimer *gAttachWatchdogTimer = nil;
 
 static void ADHStartWatchdogTimer(void) {
@@ -1566,6 +1706,7 @@ static void ADHConstructor(void) {
         ADHSwizzle([UIPanGestureRecognizer class], @selector(locationInView:), @selector(adh_locationInView:));
         ADHSwizzle([UIPanGestureRecognizer class], @selector(locationOfTouch:inView:), @selector(adh_locationOfTouch:inView:));
         ADHSwizzle([UIPanGestureRecognizer class], @selector(numberOfTouches), @selector(adh_numberOfTouches));
+        ADHInstallAnyDeskClassHooks();
 
         dispatch_async(dispatch_get_main_queue(), ^{
             ADHStartWatchdogTimer();
