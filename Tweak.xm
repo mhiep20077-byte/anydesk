@@ -1234,11 +1234,12 @@ static void ADHSetupFloatingWindowIfNeeded(void) {
 
     if (activeScene) {
         gFloatingWindow = [[ADFloatingWindow alloc] initWithWindowScene:activeScene];
+        gFloatingWindow.frame = activeScene.coordinateSpace.bounds;
     } else {
         gFloatingWindow = [[ADFloatingWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
     }
 
-    gFloatingWindow.windowLevel = UIWindowLevelAlert + 50.0;
+    gFloatingWindow.windowLevel = UIWindowLevelStatusBar + 100.0;
     gFloatingWindow.backgroundColor = [UIColor clearColor];
     gFloatingWindow.rootViewController = [[ADFloatingRootVC alloc] init];
     gFloatingWindow.hidden = NO;
@@ -1292,12 +1293,27 @@ static void ADHSetupFloatingWindowIfNeeded(void) {
 
     %init;
 
+    void (^attachSoon)(void) = ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            ADHSetupFloatingWindowIfNeeded();
+        });
+    };
+
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
                                                       object:nil
                                                        queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(NSNotification * _Nonnull note) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            ADHSetupFloatingWindowIfNeeded();
-        });
+        attachSoon();
     }];
+
+    [[NSNotificationCenter defaultCenter] addObserverForName:UISceneDidActivateNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification * _Nonnull note) {
+        attachSoon();
+    }];
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        ADHSetupFloatingWindowIfNeeded();
+    });
 }

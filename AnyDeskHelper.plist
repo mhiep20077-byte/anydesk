@@ -2,11 +2,13 @@
     Filter = {
         Mode = "Any";
         Bundles = (
-            "com.philandro.anydesk",
-            "com.anydesk.anydesk"
+            "com.anydesk.AnyDesk",
+            "com.anydesk.anydesk",
+            "com.philandro.anydesk"
         );
         Executables = (
-            "AnyDesk"
+            "AnyDesk",
+            "AnyDesk-iOS"
         );
     };
 }
