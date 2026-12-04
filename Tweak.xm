@@ -21,8 +21,8 @@ static os_log_t gADHLog = nil;
 // (bằng nút 🔍 Inspector trong tweak, hoặc class-dump / Frida / LLDB),
 // điền tên selector vào 2 hằng số dưới đây để gọi trực tiếp ưu tiên số 1:
 //   Ví dụ: @"sendMouseWheel:" nhận (CGFloat delta) hoặc @"handleScrollDelta:"
-static NSString *const kADCustomScrollSelector = nil; // e.g. @"sendMouseWheel:"
-static NSString *const kADCustomKeySelector    = nil; // e.g. @"sendKeyCode:modifiers:pressed:"
+static NSString *const kADCustomScrollSelector = @""; // e.g. @"sendMouseWheel:"
+static NSString *const kADCustomKeySelector    = @""; // e.g. @"sendKeyCode:modifiers:pressed:"
 
 // Cấu hình cuộn chuột
 static const CGFloat kADScrollStepPixels     = 42.0;  // Độ lớn mỗi nấc cuộn (px)
