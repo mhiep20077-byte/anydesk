@@ -169,6 +169,9 @@ static NSUInteger gADScrollOverrideTouches = 2;
 
 @class ADFloatingPanelView;
 
+static BOOL gADLastScrollHitSubmitMouse = NO;
+static short gADLastSubmitMouseWheel = 0;
+
 @interface ADInputBridge : NSObject
 @property (nonatomic, weak) UIResponder *capturedInputResponder;
 @property (nonatomic, weak) UIPanGestureRecognizer *capturedScrollPan;
@@ -180,7 +183,7 @@ static NSUInteger gADScrollOverrideTouches = 2;
 @property (nonatomic, strong) ADHScrollPanProxy *activeHoldProxy;
 @property (nonatomic, assign) BOOL invertScroll;
 @property (nonatomic, assign) BOOL useCommandModifier;
-@property (nonatomic, assign) BOOL usePressesKeyMode;
+@property (nonatomic, assign) NSInteger keyDispatchMode; // 0 = KBHelper.injectKeyCode, 1 = KBHelper.processKey, 2 = remoteVC.keyEvent:
 
 + (instancetype)shared;
 - (UIWindow *)anyDeskMainWindow;
@@ -277,62 +280,42 @@ static NSUInteger gADScrollOverrideTouches = 2;
 }
 
 - (id)findKeyboardHelperOnVC:(UIViewController *)remoteVC {
-    if (self.capturedKeyboardHelper) return self.capturedKeyboardHelper;
-    if (!remoteVC) return nil;
-    Class kbCls = NSClassFromString(@"KeyboardHelper");
-    if (!kbCls) return nil;
-
-    Class cls = [remoteVC class];
-    while (cls && cls != [UIViewController class]) {
-        unsigned int count = 0;
-        Ivar *ivars = class_copyIvarList(cls, &count);
-        if (ivars) {
-            for (unsigned int i = 0; i < count; i++) {
-                const char *type = ivar_getTypeEncoding(ivars[i]) ?: "";
-                if (type[0] == '@') {
-                    id val = object_getIvar(remoteVC, ivars[i]);
-                    if (val && [val isKindOfClass:kbCls]) {
-                        self.capturedKeyboardHelper = val;
-                        free(ivars);
-                        return val;
-                    }
-                }
+    if (remoteVC) {
+        SEL khSel = NSSelectorFromString(@"keyboardHelper");
+        if ([remoteVC respondsToSelector:khSel]) {
+            id kh = ((id (*)(id, SEL))objc_msgSend)(remoteVC, khSel);
+            if (kh) {
+                self.capturedKeyboardHelper = kh;
+                return kh;
             }
-            free(ivars);
         }
-        cls = class_getSuperclass(cls);
+        Ivar iv = class_getInstanceVariable([remoteVC class], "_keyboardHelper");
+        if (iv) {
+            id val = object_getIvar(remoteVC, iv);
+            if (val) {
+                self.capturedKeyboardHelper = val;
+                return val;
+            }
+        }
     }
-    return nil;
+    return self.capturedKeyboardHelper;
 }
 
 - (void *)findDrawingAreaOnVC:(UIViewController *)remoteVC {
-    if (self.capturedDrawingArea != NULL) return self.capturedDrawingArea;
-    if (!remoteVC) return NULL;
-
-    Class cls = [remoteVC class];
-    while (cls && cls != [UIViewController class]) {
-        unsigned int count = 0;
-        Ivar *ivars = class_copyIvarList(cls, &count);
-        if (ivars) {
-            for (unsigned int i = 0; i < count; i++) {
-                const char *name = ivar_getName(ivars[i]) ?: "";
-                const char *type = ivar_getTypeEncoding(ivars[i]) ?: "";
-                NSString *lowName = [[NSString stringWithUTF8String:name] lowercaseString];
-                if (type[0] == '^' && ([lowName containsString:@"drawing"] || [lowName containsString:@"render"] || [lowName containsString:@"area"])) {
-                    ptrdiff_t offset = ivar_getOffset(ivars[i]);
-                    void *ptr = *(void * const *)((const uint8_t *)(__bridge const void *)remoteVC + offset);
-                    if (ptr != NULL) {
-                        self.capturedDrawingArea = ptr;
-                        free(ivars);
-                        return ptr;
-                    }
-                }
+    // Ưu tiên ĐÚNG ivar drawing_area_ thật của RemoteDeskRenderViewController!
+    // (KHÔNG dùng tham số của installRenderView: vì đó là con trỏ khác offset!)
+    if (remoteVC) {
+        Ivar exactIvar = class_getInstanceVariable([remoteVC class], "drawing_area_");
+        if (exactIvar) {
+            ptrdiff_t offset = ivar_getOffset(exactIvar);
+            void *ptr = *(void * const *)((const uint8_t *)(__bridge const void *)remoteVC + offset);
+            if (ptr != NULL) {
+                self.capturedDrawingArea = ptr;
+                return ptr;
             }
-            free(ivars);
         }
-        cls = class_getSuperclass(cls);
     }
-    return NULL;
+    return self.capturedDrawingArea;
 }
 
 - (UIPanGestureRecognizer *)findAnyDeskScrollGestureOnVC:(UIViewController *)remoteVC outView:(UIView **)outView {
@@ -637,39 +620,85 @@ static NSUInteger gADScrollOverrideTouches = 2;
     return YES;
 }
 
+- (CGPoint)activeRemotePointerPointOnVC:(UIViewController *)remoteVC {
+    if (!remoteVC) return CGPointMake(195, 422);
+    SEL tpSel = NSSelectorFromString(@"touchpadPoint");
+    if ([remoteVC respondsToSelector:tpSel]) {
+        CGPoint tp = ((CGPoint (*)(id, SEL))objc_msgSend)(remoteVC, tpSel);
+        if (tp.x > 1.0 || tp.y > 1.0) return tp;
+    }
+    UIView *v = remoteVC.view;
+    SEL rvSel = NSSelectorFromString(@"remoteDeskRenderView");
+    if ([remoteVC respondsToSelector:rvSel]) {
+        UIView *rv = ((id (*)(id, SEL))objc_msgSend)(remoteVC, rvSel);
+        if ([rv isKindOfClass:[UIView class]] && rv.bounds.size.width > 10.0) v = rv;
+    }
+    return v ? CGPointMake(CGRectGetMidX(v.bounds), CGRectGetMidY(v.bounds)) : CGPointMake(195, 422);
+}
+
+- (BOOL)dispatchDirectAnyDeskWheelOnVC:(UIViewController *)remoteVC scrollUp:(BOOL)scrollUp {
+    if (!remoteVC) return NO;
+    CGPoint pt = [self activeRemotePointerPointOnVC:remoteVC];
+    CGFloat deltaY = [self signedDeltaForScrollUp:scrollUp];
+    short wheelStep = (short)((scrollUp ? 1 : -1) * (self.invertScroll ? -1 : 1));
+
+    SEL procSel = NSSelectorFromString(@"processScrollToPoint:");
+    SEL submitSel = NSSelectorFromString(@"submitMouse:point:wheel:");
+    SEL setScrollSel = NSSelectorFromString(@"setScrolling:");
+    SEL setStartSel = NSSelectorFromString(@"setStartScrollPoint:");
+    SEL setPrevYSel = NSSelectorFromString(@"setPreviousScrollPositionY:");
+
+    gADLastScrollHitSubmitMouse = NO;
+
+    if ([remoteVC respondsToSelector:procSel]) {
+        @try {
+            if ([remoteVC respondsToSelector:setScrollSel]) {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(remoteVC, setScrollSel, YES);
+            }
+            if ([remoteVC respondsToSelector:setStartSel]) {
+                ((void (*)(id, SEL, CGPoint))objc_msgSend)(remoteVC, setStartSel, pt);
+            }
+            if ([remoteVC respondsToSelector:setPrevYSel]) {
+                ((void (*)(id, SEL, double))objc_msgSend)(remoteVC, setPrevYSel, (double)pt.y);
+            }
+            ((void (*)(id, SEL, CGPoint))objc_msgSend)(remoteVC, procSel, CGPointMake(pt.x, pt.y + deltaY));
+            if ([remoteVC respondsToSelector:setScrollSel]) {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(remoteVC, setScrollSel, NO);
+            }
+        } @catch (NSException *ex) {
+            ADHLog(@"[WARN] processScrollToPoint: exception: %@", ex.reason);
+        }
+    }
+
+    if (!gADLastScrollHitSubmitMouse && [remoteVC respondsToSelector:submitSel]) {
+        @try {
+            short w = (short)(wheelStep * 3);
+            ((void (*)(id, SEL, int, CGPoint, short))objc_msgSend)(remoteVC, submitSel, 0, pt, w);
+            ADHLog(@"[SCROLL] Direct submitMouse:0 point=(%.1f,%.1f) wheel=%d", pt.x, pt.y, (int)w);
+            return YES;
+        } @catch (NSException *ex) {
+            ADHLog(@"[WARN] submitMouse:point:wheel: exception: %@", ex.reason);
+        }
+    }
+
+    return gADLastScrollHitSubmitMouse;
+}
+
 - (void)sendSingleScrollUp:(BOOL)scrollUp {
     CGFloat deltaY = [self signedDeltaForScrollUp:scrollUp];
+    if ([self tryDirectCustomScrollDelta:deltaY]) return;
 
-    // Tier 1: Direct custom selector nếu cấu hình
-    if ([self tryDirectCustomScrollDelta:deltaY]) {
-        ADHLog(@"[SCROLL] Tier1 direct selector delta=%.1f", deltaY);
-        return;
-    }
-
-    // Tier 2 (CHÍNH THỨC CHO ANYDESK): Gọi thẳng -[RemoteDeskRenderViewController handleScroll:]
-    // bằng chính pointer scrollRecognizer thật của AnyDesk!
     UIViewController *remoteVC = [self findRemoteDeskRenderVC];
-    UIView *scrollView = nil;
-    UIPanGestureRecognizer *scrollRec = [self findAnyDeskScrollGestureOnVC:remoteVC outView:&scrollView];
-    if (remoteVC && scrollRec) {
-        [self dispatchHandleScrollOnVC:remoteVC gesture:scrollRec state:UIGestureRecognizerStateBegan translation:CGPointZero velocity:CGPointZero];
-        [self dispatchHandleScrollOnVC:remoteVC gesture:scrollRec state:UIGestureRecognizerStateChanged translation:CGPointMake(0, deltaY) velocity:CGPointMake(0, deltaY * 14.0)];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.03 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [self dispatchHandleScrollOnVC:remoteVC gesture:scrollRec state:UIGestureRecognizerStateEnded translation:CGPointMake(0, deltaY) velocity:CGPointZero];
-        });
-        ADHLog(@"[SCROLL] Direct RemoteDeskRenderViewController.handleScroll: delta=%.1f (minTouches=%lu)",
-               deltaY, (unsigned long)scrollRec.minimumNumberOfTouches);
+    if (remoteVC && [self dispatchDirectAnyDeskWheelOnVC:remoteVC scrollUp:scrollUp]) {
         return;
     }
 
-    // Tier 3: Fallback cuộn UIScrollView hoặc gửi phím Up/Down Arrow
     UIScrollView *sv = [self findActiveScrollView];
     if (sv && sv.contentSize.height > sv.bounds.size.height + 10.0) {
         CGPoint offset = sv.contentOffset;
         CGFloat maxY = MAX(0, sv.contentSize.height - sv.bounds.size.height + sv.adjustedContentInset.bottom);
         offset.y = MAX(-sv.adjustedContentInset.top, MIN(maxY, offset.y - deltaY * 1.5));
         [sv setContentOffset:offset animated:YES];
-        ADHLog(@"[SCROLL] Tier3 UIScrollView fallback offsetY=%.1f", offset.y);
         return;
     }
 
@@ -679,51 +708,14 @@ static NSUInteger gADScrollOverrideTouches = 2;
 
 - (void)beginContinuousScrollUp:(BOOL)scrollUp {
     [self endContinuousScroll];
-
-    CGFloat deltaY = [self signedDeltaForScrollUp:scrollUp];
-    if ([self tryDirectCustomScrollDelta:deltaY]) return;
-
-    UIViewController *remoteVC = [self findRemoteDeskRenderVC];
-    UIView *scrollView = nil;
-    UIPanGestureRecognizer *scrollRec = [self findAnyDeskScrollGestureOnVC:remoteVC outView:&scrollView];
-    if (remoteVC && scrollRec) {
-        self.activeHoldGesture = scrollRec;
-        self.activeHoldTranslation = CGPointZero;
-        [self dispatchHandleScrollOnVC:remoteVC gesture:scrollRec state:UIGestureRecognizerStateBegan translation:CGPointZero velocity:CGPointZero];
-        [self stepContinuousScrollUp:scrollUp];
-        return;
-    }
-
     [self sendSingleScrollUp:scrollUp];
 }
 
 - (void)stepContinuousScrollUp:(BOOL)scrollUp {
-    CGFloat deltaY = [self signedDeltaForScrollUp:scrollUp];
-    UIViewController *remoteVC = [self findRemoteDeskRenderVC];
-    if (remoteVC && self.activeHoldGesture) {
-        CGPoint nextTrans = CGPointMake(0, self.activeHoldTranslation.y + deltaY);
-        self.activeHoldTranslation = nextTrans;
-        [self dispatchHandleScrollOnVC:remoteVC
-                               gesture:self.activeHoldGesture
-                                 state:UIGestureRecognizerStateChanged
-                           translation:nextTrans
-                              velocity:CGPointMake(0, deltaY * 14.0)];
-        // Nếu handleScroll: gọi setTranslation:CGPointZero bên trong, đồng bộ lại
-        self.activeHoldTranslation = gADScrollOverrideTranslation;
-        return;
-    }
     [self sendSingleScrollUp:scrollUp];
 }
 
 - (void)endContinuousScroll {
-    UIViewController *remoteVC = [self findRemoteDeskRenderVC];
-    if (remoteVC && self.activeHoldGesture) {
-        [self dispatchHandleScrollOnVC:remoteVC
-                               gesture:self.activeHoldGesture
-                                 state:UIGestureRecognizerStateEnded
-                           translation:self.activeHoldTranslation
-                              velocity:CGPointZero];
-    }
     self.activeHoldGesture = nil;
     self.activeHoldTranslation = CGPointZero;
     self.activeHoldProxy = nil;
@@ -799,13 +791,14 @@ static NSUInteger gADScrollOverrideTouches = 2;
         }
     }
 
-    // Tier 1B (CHÍNH THỨC C++ CORE ANYDESK): Gọi thẳng KeyboardHelper.injectKeyCode:onDrawingArea:isUp:
-    // Đi thẳng xuống DeskRT C++ engine, bỏ qua hoàn toàn giới hạn UIKit FirstResponder trên iPhone!
+    // Tier 1B (CHÍNH THỨC C++ CORE ANYDESK): Dùng ĐÚNG ivar drawing_area_ thật của RemoteDeskRenderViewController!
     id kbHelper = [self findKeyboardHelperOnVC:remoteVC];
     void *drawingArea = [self findDrawingAreaOnVC:remoteVC];
     SEL mapSel = NSSelectorFromString(@"mappedKeyCodeFrom:");
     SEL injectSel = NSSelectorFromString(@"injectKeyCode:onDrawingArea:isUp:");
-    if (kbHelper && drawingArea != NULL &&
+    SEL procKeySel = NSSelectorFromString(@"processKey:isKeyUp:onDrawingArea:");
+
+    if (self.keyDispatchMode == 0 && kbHelper && drawingArea != NULL &&
         [kbHelper respondsToSelector:mapSel] &&
         [kbHelper respondsToSelector:injectSel]) {
         int mappedMain = ((int (*)(id, SEL, NSInteger))objc_msgSend)(kbHelper, mapSel, (NSInteger)keyCode);
@@ -827,7 +820,7 @@ static NSUInteger gADScrollOverrideTouches = 2;
                 }
                 ((void (*)(id, SEL, int, void *, BOOL))objc_msgSend)(kbHelper, injectSel, mappedMain, drawingArea, NO);
 
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.04 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.045 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                     @try {
                         ((void (*)(id, SEL, int, void *, BOOL))objc_msgSend)(kbHelper, injectSel, mappedMain, drawingArea, YES);
                         if (mappedMod != 0) {
@@ -836,9 +829,9 @@ static NSUInteger gADScrollOverrideTouches = 2;
                     } @catch (NSException *ex) {
                         ADHLog(@"[WARN] injectKeyCode UP exception: %@", ex.reason);
                     }
-                    if (completion) completion(YES, @"KBHelper");
+                    if (completion) completion(YES, [NSString stringWithFormat:@"Core %d+%d", mappedMod, mappedMain]);
                 });
-                ADHLog(@"[KEY] KeyboardHelper.injectKeyCode mod=%d key=%d area=%p", mappedMod, mappedMain, drawingArea);
+                ADHLog(@"[KEY] KeyboardHelper.injectKeyCode mod=%d key=%d drawing_area_=%p", mappedMod, mappedMain, drawingArea);
                 return;
             } @catch (NSException *ex) {
                 ADHLog(@"[WARN] KeyboardHelper.injectKeyCode exception: %@", ex.reason);
@@ -846,10 +839,31 @@ static NSUInteger gADScrollOverrideTouches = 2;
         }
     }
 
+    // Tier 1C (Chế độ K:Proc hoặc fallback): gọi processKey:isKeyUp:onDrawingArea:
+    if (self.keyDispatchMode <= 1 && kbHelper && drawingArea != NULL && [kbHelper respondsToSelector:procKeySel]) {
+        ADHKeyProxy *kProxy = [[ADHKeyProxy alloc] init];
+        kProxy.keyCode = keyCode;
+        kProxy.modifierFlags = modifiers;
+        kProxy.characters = input ?: @"";
+        kProxy.charactersIgnoringModifiers = input ?: @"";
+
+        @try {
+            ((void (*)(id, SEL, id, BOOL, void *))objc_msgSend)(kbHelper, procKeySel, (id)kProxy, NO, drawingArea);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.045 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                @try {
+                    ((void (*)(id, SEL, id, BOOL, void *))objc_msgSend)(kbHelper, procKeySel, (id)kProxy, YES, drawingArea);
+                } @catch (NSException *ex) {}
+                if (completion) completion(YES, @"ProcKey");
+            });
+            return;
+        } @catch (NSException *ex) {
+            ADHLog(@"[WARN] processKey exception: %@", ex.reason);
+        }
+    }
+
     // Tier 2: Gọi thẳng -[RemoteDeskRenderViewController keyEvent:(UIKeyCommand *)]
-    // (đúng kiến trúc KeyboardInputDetector -> keyEvent: của AnyDesk!)
     SEL keyEventSel = NSSelectorFromString(@"keyEvent:");
-    if (!self.usePressesKeyMode && remoteVC && [remoteVC respondsToSelector:keyEventSel] && input.length > 0) {
+    if (remoteVC && [remoteVC respondsToSelector:keyEventSel] && input.length > 0) {
         UIKeyCommand *realCmd = [UIKeyCommand commandWithTitle:@""
                                                          image:nil
                                                         action:keyEventSel
@@ -952,18 +966,29 @@ static NSUInteger gADScrollOverrideTouches = 2;
 }
 
 - (NSString *)dumpRuntimeHierarchy {
-    NSMutableString *out = [NSMutableString stringWithString:@"===== [AnyDeskHelper v1.0.4 Inspector] =====\n"];
+    NSMutableString *out = [NSMutableString stringWithString:@"===== [AnyDeskHelper v1.0.5 Inspector] =====\n"];
     UIWindow *mainWin = [self anyDeskMainWindow];
     UIViewController *topVC = [self topViewControllerFrom:mainWin.rootViewController];
     UIViewController *remoteVC = [self findRemoteDeskRenderVC];
     id kbHelper = [self findKeyboardHelperOnVC:remoteVC];
     void *drawingArea = [self findDrawingAreaOnVC:remoteVC];
 
-    [out appendFormat:@"BundleID    : %@\n", NSBundle.mainBundle.bundleIdentifier];
-    [out appendFormat:@"TopVC       : %@\n", NSStringFromClass([topVC class])];
-    [out appendFormat:@"RemoteVC    : %@\n", remoteVC ? NSStringFromClass([remoteVC class]) : @"(nil)"];
-    [out appendFormat:@"KBHelper    : %@\n", kbHelper ? [NSString stringWithFormat:@"%@ (%p)", NSStringFromClass([kbHelper class]), kbHelper] : @"(nil)"];
-    [out appendFormat:@"DrawingArea : %p\n", drawingArea];
+    [out appendFormat:@"BundleID      : %@\n", NSBundle.mainBundle.bundleIdentifier];
+    [out appendFormat:@"TopVC         : %@\n", NSStringFromClass([topVC class])];
+    [out appendFormat:@"KBHelper      : %@ (%p)\n", NSStringFromClass([kbHelper class]), kbHelper];
+    [out appendFormat:@"drawing_area_ : %p\n", drawingArea];
+    [out appendFormat:@"lastWheel     : %d (hitSubmit=%d)\n", (int)gADLastSubmitMouseWheel, gADLastScrollHitSubmitMouse];
+
+    if (kbHelper && [kbHelper respondsToSelector:NSSelectorFromString(@"mappedKeyCodeFrom:")]) {
+        SEL mapSel = NSSelectorFromString(@"mappedKeyCodeFrom:");
+        int mCtrl = ((int (*)(id, SEL, NSInteger))objc_msgSend)(kbHelper, mapSel, (NSInteger)UIKeyboardHIDUsageKeyboardLeftControl);
+        int mCmd  = ((int (*)(id, SEL, NSInteger))objc_msgSend)(kbHelper, mapSel, (NSInteger)UIKeyboardHIDUsageKeyboardLeftGUI);
+        int mC    = ((int (*)(id, SEL, NSInteger))objc_msgSend)(kbHelper, mapSel, (NSInteger)UIKeyboardHIDUsageKeyboardC);
+        int mV    = ((int (*)(id, SEL, NSInteger))objc_msgSend)(kbHelper, mapSel, (NSInteger)UIKeyboardHIDUsageKeyboardV);
+        int mEsc  = ((int (*)(id, SEL, NSInteger))objc_msgSend)(kbHelper, mapSel, (NSInteger)UIKeyboardHIDUsageKeyboardEscape);
+        int mEnt  = ((int (*)(id, SEL, NSInteger))objc_msgSend)(kbHelper, mapSel, (NSInteger)UIKeyboardHIDUsageKeyboardReturnOrEnter);
+        [out appendFormat:@"mappedKeyCode : Ctrl=%d Cmd=%d C=%d V=%d Esc=%d Enter=%d\n", mCtrl, mCmd, mC, mV, mEsc, mEnt];
+    }
 
     // Dump ALL ivars of RemoteDeskRenderViewController
     if (remoteVC) {
@@ -1193,7 +1218,7 @@ static NSUInteger gADScrollOverrideTouches = 2;
                                         action:@selector(toggleInvertScroll)];
     self.invertBtn.titleLabel.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightMedium];
 
-    self.keyModeBtn = [self makeButtonWithTitle:[ADInputBridge shared].usePressesKeyMode ? @"K:Prs" : @"K:Cmd"
+    self.keyModeBtn = [self makeButtonWithTitle:@"K:Core"
                                         bgAlpha:0.12
                                          action:@selector(toggleKeyMode)];
     self.keyModeBtn.titleLabel.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightSemibold];
@@ -1315,9 +1340,11 @@ static NSUInteger gADScrollOverrideTouches = 2;
 - (void)toggleKeyMode {
     [self.haptic impactOccurred];
     ADInputBridge *b = [ADInputBridge shared];
-    b.usePressesKeyMode = !b.usePressesKeyMode;
-    [self.keyModeBtn setTitle:(b.usePressesKeyMode ? @"K:Prs" : @"K:Cmd") forState:UIControlStateNormal];
-    [self showFeedbackText:b.usePressesKeyMode ? @"UIPress Mode" : @"keyEvent Mode"];
+    b.keyDispatchMode = (b.keyDispatchMode + 1) % 3;
+    NSArray<NSString *> *titles = @[@"K:Core", @"K:Proc", @"K:Cmd"];
+    NSArray<NSString *> *toasts = @[@"injectKeyCode", @"processKey", @"keyEvent"];
+    [self.keyModeBtn setTitle:titles[b.keyDispatchMode] forState:UIControlStateNormal];
+    [self showFeedbackText:toasts[b.keyDispatchMode]];
 }
 
 - (void)tapInspect {
@@ -1626,15 +1653,14 @@ static void ADHSwizzle(Class cls, SEL origSel, SEL swizSel) {
 
 @end
 
-// Hook runtime vào RemoteDeskRenderViewController & KeyboardHelper để bắt drawingArea + KeyboardHelper!
-static void (*gOrigInstallRenderView)(id, SEL, void *) = NULL;
-static void ADH_installRenderView(id self, SEL _cmd, void *area) {
-    if (area != NULL) {
-        [ADInputBridge shared].capturedDrawingArea = area;
-        [ADInputBridge shared].activeRemoteVC = (UIViewController *)self;
-        ADHLog(@"[HOOK] Captured drawingArea=%p from RemoteDeskRenderViewController.installRenderView:", area);
+// Hook runtime vào RemoteDeskRenderViewController.submitMouse:point:wheel: để theo dõi giá trị wheel thật
+static void (*gOrigSubmitMouse)(id, SEL, int, CGPoint, short) = NULL;
+static void ADH_submitMouse(id self, SEL _cmd, int buttons, CGPoint point, short wheel) {
+    if (wheel != 0) {
+        gADLastScrollHitSubmitMouse = YES;
+        gADLastSubmitMouseWheel = wheel;
     }
-    if (gOrigInstallRenderView) gOrigInstallRenderView(self, _cmd, area);
+    if (gOrigSubmitMouse) gOrigSubmitMouse(self, _cmd, buttons, point, wheel);
 }
 
 static void (*gOrigInjectKeyCode)(id, SEL, int, void *, BOOL) = NULL;
@@ -1647,10 +1673,10 @@ static void ADH_injectKeyCode(id self, SEL _cmd, int code, void *area, BOOL isUp
 static void ADHInstallAnyDeskClassHooks(void) {
     Class remoteCls = NSClassFromString(@"RemoteDeskRenderViewController");
     if (remoteCls) {
-        SEL sel = NSSelectorFromString(@"installRenderView:");
+        SEL sel = NSSelectorFromString(@"submitMouse:point:wheel:");
         Method m = class_getInstanceMethod(remoteCls, sel);
-        if (m && !gOrigInstallRenderView) {
-            gOrigInstallRenderView = (void (*)(id, SEL, void *))method_setImplementation(m, (IMP)ADH_installRenderView);
+        if (m && !gOrigSubmitMouse) {
+            gOrigSubmitMouse = (void (*)(id, SEL, int, CGPoint, short))method_setImplementation(m, (IMP)ADH_submitMouse);
         }
     }
     Class kbCls = NSClassFromString(@"KeyboardHelper");
