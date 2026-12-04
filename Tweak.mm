@@ -1045,7 +1045,7 @@ static int gADLastInjectedKeyCode = 0;
 }
 
 - (NSString *)dumpRuntimeHierarchy {
-    NSMutableString *out = [NSMutableString stringWithString:@"===== [AnyDeskHelper v1.0.8 Inspector] =====\n"];
+    NSMutableString *out = [NSMutableString stringWithString:@"===== [AnyDeskHelper v1.0.9 Inspector] =====\n"];
     UIWindow *mainWin = [self anyDeskMainWindow];
     UIViewController *topVC = [self topViewControllerFrom:mainWin.rootViewController];
     UIViewController *remoteVC = [self findRemoteDeskRenderVC];
@@ -1238,14 +1238,19 @@ static int gADLastInjectedKeyCode = 0;
         self.expandedStack.translatesAutoresizingMaskIntoConstraints = NO;
         [self.blurView.contentView addSubview:self.expandedStack];
 
-        [NSLayoutConstraint activateConstraints:@[
-            [self.expandedStack.topAnchor constraintEqualToAnchor:self.blurView.contentView.topAnchor constant:6],
-            [self.expandedStack.leadingAnchor constraintEqualToAnchor:self.blurView.contentView.leadingAnchor constant:7],
-            [self.expandedStack.trailingAnchor constraintEqualToAnchor:self.blurView.contentView.trailingAnchor constant:-7],
-            [self.expandedStack.bottomAnchor constraintEqualToAnchor:self.blurView.contentView.bottomAnchor constant:-6]
-        ]];
+        NSLayoutConstraint *topC = [self.expandedStack.topAnchor constraintEqualToAnchor:self.blurView.contentView.topAnchor constant:6];
+        NSLayoutConstraint *leadC = [self.expandedStack.leadingAnchor constraintEqualToAnchor:self.blurView.contentView.leadingAnchor constant:7];
+        NSLayoutConstraint *trailC = [self.expandedStack.trailingAnchor constraintEqualToAnchor:self.blurView.contentView.trailingAnchor constant:-7];
+        NSLayoutConstraint *botC = [self.expandedStack.bottomAnchor constraintEqualToAnchor:self.blurView.contentView.bottomAnchor constant:-6];
+        trailC.priority = UILayoutPriorityDefaultHigh;
+        botC.priority = UILayoutPriorityDefaultHigh;
+        [NSLayoutConstraint activateConstraints:@[topC, leadC, trailC, botC]];
 
         [self rebuildExpandedUI];
+
+        UITapGestureRecognizer *expandTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleCollapsedTap:)];
+        expandTap.cancelsTouchesInView = NO;
+        [self addGestureRecognizer:expandTap];
 
         UIPanGestureRecognizer *drag = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleDrag:)];
         drag.delaysTouchesBegan = NO;
@@ -1260,7 +1265,7 @@ static int gADLastInjectedKeyCode = 0;
 
 - (CGSize)preferredPanelSize {
     if (self.collapsed) {
-        return CGSizeMake(42, 42);
+        return CGSizeMake(44, 44);
     }
     if (self.verticalLayout) {
         return CGSizeMake(108, self.settingsExpanded ? 268 : 206);
@@ -1270,13 +1275,26 @@ static int gADLastInjectedKeyCode = 0;
 
 - (void)buildCollapsedUI {
     self.collapsedButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.collapsedButton.frame = CGRectMake(0, 0, 42, 42);
-    self.collapsedButton.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.collapsedButton.translatesAutoresizingMaskIntoConstraints = NO;
     self.collapsedButton.tintColor = [UIColor whiteColor];
     [self.collapsedButton setTitle:@"⌨" forState:UIControlStateNormal];
-    self.collapsedButton.titleLabel.font = [UIFont systemFontOfSize:19 weight:UIFontWeightSemibold];
-    [self.collapsedButton addTarget:self action:@selector(toggleCollapseTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.collapsedButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.collapsedButton.titleLabel.font = [UIFont systemFontOfSize:20 weight:UIFontWeightSemibold];
+    self.collapsedButton.userInteractionEnabled = NO;
     [self.blurView.contentView addSubview:self.collapsedButton];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [self.collapsedButton.topAnchor constraintEqualToAnchor:self.blurView.contentView.topAnchor],
+        [self.collapsedButton.bottomAnchor constraintEqualToAnchor:self.blurView.contentView.bottomAnchor],
+        [self.collapsedButton.leadingAnchor constraintEqualToAnchor:self.blurView.contentView.leadingAnchor],
+        [self.collapsedButton.trailingAnchor constraintEqualToAnchor:self.blurView.contentView.trailingAnchor]
+    ]];
+}
+
+- (void)handleCollapsedTap:(UITapGestureRecognizer *)gr {
+    if (self.collapsed && gr.state == UIGestureRecognizerStateEnded) {
+        [self toggleCollapseTapped];
+    }
 }
 
 - (UIButton *)makeKeyButton:(NSString *)title color:(UIColor *)bgColor font:(UIFont *)font action:(SEL)sel {
@@ -1469,11 +1487,18 @@ static int gADLastInjectedKeyCode = 0;
 
 - (void)applySizeAnimated:(BOOL)animated savePosition:(BOOL)savePos {
     CGSize targetSize = [self preferredPanelSize];
-    CGFloat targetRadius = self.collapsed ? 21.0 : 15.0;
-    CGFloat targetAlpha = self.collapsed ? 0.72 : 0.96;
+    CGFloat targetRadius = self.collapsed ? 22.0 : 15.0;
+    CGFloat targetAlpha = self.collapsed ? 0.85 : 0.96;
 
     self.collapsedButton.hidden = !self.collapsed;
     self.expandedStack.hidden = self.collapsed;
+    if (self.collapsed) {
+        [self.blurView.contentView bringSubviewToFront:self.collapsedButton];
+    }
+    self.layer.borderWidth = self.collapsed ? 1.2 : 0.8;
+    self.layer.borderColor = self.collapsed
+        ? [[UIColor colorWithRed:0.20 green:0.65 blue:1.0 alpha:0.85] CGColor]
+        : [[UIColor colorWithWhite:1.0 alpha:0.20] CGColor];
 
     void (^apply)(void) = ^{
         CGPoint oldCenter = self.center;
