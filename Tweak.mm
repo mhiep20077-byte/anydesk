@@ -171,6 +171,10 @@ static NSUInteger gADScrollOverrideTouches = 2;
 
 static BOOL gADLastScrollHitSubmitMouse = NO;
 static short gADLastSubmitMouseWheel = 0;
+static BOOL gADHasRealMousePoint = NO;
+static CGPoint gADLastRealMousePoint = {0, 0};
+static CGPoint gADLastSubmittedScrollPoint = {0, 0};
+static BOOL gADDispatchingSyntheticScroll = NO;
 static int gADLearnedCtrlCode = 0;
 static int gADLearnedCmdCode = 0;
 static int gADLastInjectedKeyCode = 0;
@@ -623,27 +627,30 @@ static int gADLastInjectedKeyCode = 0;
     return YES;
 }
 
-- (CGPoint)activeRemotePointerPointOnVC:(UIViewController *)remoteVC {
+- (CGPoint)safeRemoteCenterPointOnVC:(UIViewController *)remoteVC {
     if (!remoteVC) return CGPointMake(195, 422);
-    SEL tpSel = NSSelectorFromString(@"touchpadPoint");
-    if ([remoteVC respondsToSelector:tpSel]) {
-        CGPoint tp = ((CGPoint (*)(id, SEL))objc_msgSend)(remoteVC, tpSel);
-        if (tp.x > 1.0 || tp.y > 1.0) return tp;
-    }
     UIView *v = remoteVC.view;
     SEL rvSel = NSSelectorFromString(@"remoteDeskRenderView");
     if ([remoteVC respondsToSelector:rvSel]) {
         UIView *rv = ((id (*)(id, SEL))objc_msgSend)(remoteVC, rvSel);
-        if ([rv isKindOfClass:[UIView class]] && rv.bounds.size.width > 10.0) v = rv;
+        if ([rv isKindOfClass:[UIView class]] && rv.bounds.size.width > 10.0 && rv.bounds.size.height > 10.0) {
+            return [rv convertPoint:CGPointMake(CGRectGetMidX(rv.bounds), CGRectGetMidY(rv.bounds)) toView:remoteVC.view];
+        }
     }
     return v ? CGPointMake(CGRectGetMidX(v.bounds), CGRectGetMidY(v.bounds)) : CGPointMake(195, 422);
 }
 
+- (CGPoint)activeRemotePointerPointOnVC:(UIViewController *)remoteVC {
+    if (gADHasRealMousePoint) {
+        return gADLastRealMousePoint;
+    }
+    return [self safeRemoteCenterPointOnVC:remoteVC];
+}
+
 - (BOOL)dispatchDirectAnyDeskWheelOnVC:(UIViewController *)remoteVC scrollUp:(BOOL)scrollUp {
     if (!remoteVC) return NO;
-    CGPoint pt = [self activeRemotePointerPointOnVC:remoteVC];
-    CGFloat deltaY = [self signedDeltaForScrollUp:scrollUp];
-    short wheelStep = (short)((scrollUp ? 1 : -1) * (self.invertScroll ? -1 : 1));
+    short wheelDir = (short)((scrollUp ? 1 : -1) * (self.invertScroll ? -1 : 1));
+    short wheelVal = (short)(wheelDir * 30);
 
     SEL procSel = NSSelectorFromString(@"processScrollToPoint:");
     SEL submitSel = NSSelectorFromString(@"submitMouse:point:wheel:");
@@ -652,36 +659,49 @@ static int gADLastInjectedKeyCode = 0;
     SEL setPrevYSel = NSSelectorFromString(@"setPreviousScrollPositionY:");
 
     gADLastScrollHitSubmitMouse = NO;
+    gADDispatchingSyntheticScroll = YES;
 
-    if ([remoteVC respondsToSelector:procSel]) {
-        @try {
+    @try {
+        // Ưu tiên #1: Nếu đã bắt được đúng tọa độ chuột thật từ submitMouse:point:wheel: của user
+        // (nằm gọn trong màn hình PC, không bị dính vùng đen dưới cùng y > 1080) -> bắn thẳng wheel tại đúng điểm đó!
+        if (gADHasRealMousePoint && [remoteVC respondsToSelector:submitSel]) {
+            ((void (*)(id, SEL, int, CGPoint, short))objc_msgSend)(remoteVC, submitSel, 0, gADLastRealMousePoint, wheelVal);
+            ADHLog(@"[SCROLL] Direct submitMouse at realPt=(%.1f,%.1f) wheel=%d",
+                   gADLastRealMousePoint.x, gADLastRealMousePoint.y, (int)wheelVal);
+            return YES;
+        }
+
+        // Ưu tiên #2: Dùng đúng tâm khung remoteDeskRenderView (luôn nằm giữa màn hình PC 1920x1080)
+        // với bước nhỏ ±35pt để không bao giờ tràn ra vùng đen ngoài virtual screen!
+        CGPoint centerPt = [self safeRemoteCenterPointOnVC:remoteVC];
+        CGFloat smallDelta = (CGFloat)wheelDir * 35.0;
+
+        if ([remoteVC respondsToSelector:procSel]) {
             if ([remoteVC respondsToSelector:setScrollSel]) {
                 ((void (*)(id, SEL, BOOL))objc_msgSend)(remoteVC, setScrollSel, YES);
             }
             if ([remoteVC respondsToSelector:setStartSel]) {
-                ((void (*)(id, SEL, CGPoint))objc_msgSend)(remoteVC, setStartSel, pt);
+                ((void (*)(id, SEL, CGPoint))objc_msgSend)(remoteVC, setStartSel, centerPt);
             }
             if ([remoteVC respondsToSelector:setPrevYSel]) {
-                ((void (*)(id, SEL, double))objc_msgSend)(remoteVC, setPrevYSel, (double)pt.y);
+                ((void (*)(id, SEL, double))objc_msgSend)(remoteVC, setPrevYSel, (double)centerPt.y);
             }
-            ((void (*)(id, SEL, CGPoint))objc_msgSend)(remoteVC, procSel, CGPointMake(pt.x, pt.y + deltaY));
+            ((void (*)(id, SEL, CGPoint))objc_msgSend)(remoteVC, procSel, CGPointMake(centerPt.x, centerPt.y + smallDelta));
             if ([remoteVC respondsToSelector:setScrollSel]) {
                 ((void (*)(id, SEL, BOOL))objc_msgSend)(remoteVC, setScrollSel, NO);
             }
-        } @catch (NSException *ex) {
-            ADHLog(@"[WARN] processScrollToPoint: exception: %@", ex.reason);
         }
-    }
 
-    if (!gADLastScrollHitSubmitMouse && [remoteVC respondsToSelector:submitSel]) {
-        @try {
-            short w = (short)(wheelStep * 3);
-            ((void (*)(id, SEL, int, CGPoint, short))objc_msgSend)(remoteVC, submitSel, 0, pt, w);
-            ADHLog(@"[SCROLL] Direct submitMouse:0 point=(%.1f,%.1f) wheel=%d", pt.x, pt.y, (int)w);
+        if (!gADLastScrollHitSubmitMouse && [remoteVC respondsToSelector:submitSel]) {
+            ((void (*)(id, SEL, int, CGPoint, short))objc_msgSend)(remoteVC, submitSel, 0, centerPt, wheelVal);
+            ADHLog(@"[SCROLL] Fallback submitMouse at centerPt=(%.1f,%.1f) wheel=%d",
+                   centerPt.x, centerPt.y, (int)wheelVal);
             return YES;
-        } @catch (NSException *ex) {
-            ADHLog(@"[WARN] submitMouse:point:wheel: exception: %@", ex.reason);
         }
+    } @catch (NSException *ex) {
+        ADHLog(@"[WARN] dispatchDirectAnyDeskWheelOnVC exception: %@", ex.reason);
+    } @finally {
+        gADDispatchingSyntheticScroll = NO;
     }
 
     return gADLastScrollHitSubmitMouse;
@@ -1022,7 +1042,7 @@ static int gADLastInjectedKeyCode = 0;
 }
 
 - (NSString *)dumpRuntimeHierarchy {
-    NSMutableString *out = [NSMutableString stringWithString:@"===== [AnyDeskHelper v1.0.6 Inspector] =====\n"];
+    NSMutableString *out = [NSMutableString stringWithString:@"===== [AnyDeskHelper v1.0.7 Inspector] =====\n"];
     UIWindow *mainWin = [self anyDeskMainWindow];
     UIViewController *topVC = [self topViewControllerFrom:mainWin.rootViewController];
     UIViewController *remoteVC = [self findRemoteDeskRenderVC];
@@ -1033,7 +1053,10 @@ static int gADLastInjectedKeyCode = 0;
     [out appendFormat:@"TopVC         : %@\n", NSStringFromClass([topVC class])];
     [out appendFormat:@"KBHelper      : %@ (%p)\n", NSStringFromClass([kbHelper class]), kbHelper];
     [out appendFormat:@"drawing_area_ : %p\n", drawingArea];
-    [out appendFormat:@"lastWheel     : %d (hitSubmit=%d)\n", (int)gADLastSubmitMouseWheel, gADLastScrollHitSubmitMouse];
+    [out appendFormat:@"lastWheel     : %d (hitSubmit=%d) wheelPt=(%.1f,%.1f)\n",
+     (int)gADLastSubmitMouseWheel, gADLastScrollHitSubmitMouse, gADLastSubmittedScrollPoint.x, gADLastSubmittedScrollPoint.y];
+    [out appendFormat:@"lastRealMouse : has=%d pt=(%.1f,%.1f)\n",
+     gADHasRealMousePoint, gADLastRealMousePoint.x, gADLastRealMousePoint.y];
     [out appendFormat:@"lastKeyCode   : %d (learnedCtrl=%d learnedCmd=%d)\n", gADLastInjectedKeyCode, gADLearnedCtrlCode, gADLearnedCmdCode];
 
     if (remoteVC) {
@@ -1737,12 +1760,17 @@ static void ADHSwizzle(Class cls, SEL origSel, SEL swizSel) {
 
 @end
 
-// Hook runtime vào RemoteDeskRenderViewController.submitMouse:point:wheel: để theo dõi giá trị wheel thật
+// Hook runtime vào RemoteDeskRenderViewController.submitMouse:point:wheel: để theo dõi tọa độ chuột thật + wheel
 static void (*gOrigSubmitMouse)(id, SEL, int, CGPoint, short) = NULL;
 static void ADH_submitMouse(id self, SEL _cmd, int buttons, CGPoint point, short wheel) {
+    if (!gADDispatchingSyntheticScroll && wheel == 0 && (point.x > 1.0 || point.y > 1.0)) {
+        gADLastRealMousePoint = point;
+        gADHasRealMousePoint = YES;
+    }
     if (wheel != 0) {
         gADLastScrollHitSubmitMouse = YES;
         gADLastSubmitMouseWheel = wheel;
+        gADLastSubmittedScrollPoint = point;
     }
     if (gOrigSubmitMouse) gOrigSubmitMouse(self, _cmd, buttons, point, wheel);
 }
