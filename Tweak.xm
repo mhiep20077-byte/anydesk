@@ -153,8 +153,7 @@ static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
 // 4. ANYDESK RUNTIME BRIDGE (DISCOVERY + KEYBOARD + SCROLL DISPATCH)
 // ============================================================================
 
-@interface ADFloatingWindow : UIWindow
-@end
+@class ADFloatingPanelView;
 
 @interface ADInputBridge : NSObject
 @property (nonatomic, weak) UIResponder *capturedInputResponder;
@@ -206,15 +205,19 @@ static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
         if (![scene isKindOfClass:[UIWindowScene class]]) continue;
         UIWindowScene *ws = (UIWindowScene *)scene;
         for (UIWindow *win in ws.windows) {
-            if ([win isKindOfClass:[ADFloatingWindow class]]) continue;
             if (win.hidden || win.alpha <= 0.01) continue;
+            if ([NSStringFromClass([win class]) containsString:@"RemoteKeyboard"]) continue;
             [candidates addObject:win];
         }
     }
     for (UIWindow *win in candidates) {
         if (win.isKeyWindow) return win;
     }
-    return candidates.firstObject;
+    if (candidates.firstObject) return candidates.firstObject;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    return UIApplication.sharedApplication.keyWindow ?: UIApplication.sharedApplication.windows.firstObject;
+#pragma clang diagnostic pop
 }
 
 - (UIViewController *)topViewControllerFrom:(UIViewController *)vc {
@@ -243,6 +246,7 @@ static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
 
 - (void)collectViewsIn:(UIView *)root into:(NSMutableArray<UIView *> *)outViews {
     if (!root || root.hidden || root.alpha <= 0.01) return;
+    if ([NSStringFromClass([root class]) isEqualToString:@"ADFloatingPanelView"]) return;
     [outViews addObject:root];
     for (UIView *sub in root.subviews) {
         [self collectViewsIn:sub into:outViews];
@@ -811,8 +815,10 @@ static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
     if (self) {
         self.clipsToBounds = YES;
         self.layer.cornerRadius = 16.0;
-        self.layer.borderWidth = 0.8;
-        self.layer.borderColor = [[UIColor colorWithWhite:1.0 alpha:0.22] CGColor];
+        self.layer.borderWidth = 1.2;
+        self.layer.borderColor = [[UIColor colorWithRed:0.15 green:0.60 blue:1.0 alpha:0.65] CGColor];
+        self.backgroundColor = [UIColor colorWithRed:0.09 green:0.10 blue:0.13 alpha:0.86];
+        self.layer.zPosition = 99999.0;
         self.haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
 
         UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
@@ -1112,140 +1118,103 @@ static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
 @end
 
 // ============================================================================
-// 6. PASS-THROUGH WINDOW & ROTATION-AWARE ROOT VIEW CONTROLLER
+// 6. DIRECT KEY-WINDOW OVERLAY MANAGER & LOGOS HOOKS
+//    Gắn trực tiếp ADFloatingPanelView lên UIWindow chính của AnyDesk
+//    (không dùng UIWindow phụ nên không bao giờ bị ẩn trên app non-Scene / iOS 16+)
 // ============================================================================
 
-@interface ADFloatingRootVC : UIViewController
-@property (nonatomic, strong) ADFloatingPanelView *panelView;
-- (void)snapPanelToNearestEdge;
-@end
+static ADFloatingPanelView *gPanelView = nil;
+static BOOL gPanelPositioned = NO;
 
-@implementation ADFloatingRootVC
+static void ADHSnapPanelInWindow(UIWindow *win, BOOL restoreSaved) {
+    if (!gPanelView || !win) return;
+    CGRect bounds = win.bounds;
+    if (bounds.size.width < 120.0 || bounds.size.height < 120.0) return;
 
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.view.backgroundColor = [UIColor clearColor];
-
-    self.panelView = [[ADFloatingPanelView alloc] init];
-    __weak typeof(self) weakSelf = self;
-    self.panelView.onSnapNeeded = ^{
-        [weakSelf snapPanelToNearestEdge];
-    };
-    [self.view addSubview:self.panelView];
-    [self restorePanelPosition];
-}
-
-- (void)viewSafeAreaInsetsDidChange {
-    [super viewSafeAreaInsetsDidChange];
-    [self snapPanelToNearestEdge];
-}
-
-- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
-    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
-    [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
-        [self snapPanelToNearestEdge];
-    } completion:nil];
-}
-
-- (void)restorePanelPosition {
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    BOOL rightEdge = ([ud objectForKey:kPrefEdgeRight] != nil) ? [ud boolForKey:kPrefEdgeRight] : YES;
-    CGFloat yRatio = ([ud objectForKey:kPrefYRatio] != nil) ? [ud doubleForKey:kPrefYRatio] : 0.35;
-
-    CGRect bounds = self.view.bounds;
-    UIEdgeInsets safe = self.view.safeAreaInsets;
+    UIEdgeInsets safe = win.safeAreaInsets;
     CGFloat margin = 8.0;
-    CGFloat w = self.panelView.bounds.size.width;
-    CGFloat h = self.panelView.bounds.size.height;
+    CGRect f = gPanelView.frame;
 
-    CGFloat x = rightEdge ? (bounds.size.width - safe.right - w - margin) : (safe.left + margin);
-    CGFloat minY = safe.top + margin;
-    CGFloat maxY = MAX(minY, bounds.size.height - safe.bottom - h - margin);
-    CGFloat y = minY + (maxY - minY) * MAX(0.0, MIN(1.0, yRatio));
-
-    self.panelView.frame = CGRectMake(x, y, w, h);
-}
-
-- (void)snapPanelToNearestEdge {
-    CGRect bounds = self.view.bounds;
-    if (bounds.size.width <= 0 || bounds.size.height <= 0) return;
-
-    UIEdgeInsets safe = self.view.safeAreaInsets;
-    CGFloat margin = 8.0;
-    CGRect f = self.panelView.frame;
-
-    BOOL snapRight = CGRectGetMidX(f) >= (bounds.size.width * 0.5);
-    CGFloat x = snapRight ? (bounds.size.width - safe.right - f.size.width - margin) : (safe.left + margin);
-    CGFloat minY = safe.top + margin;
-    CGFloat maxY = MAX(minY, bounds.size.height - safe.bottom - f.size.height - margin);
-    CGFloat y = MAX(minY, MIN(maxY, f.origin.y));
-
-    self.panelView.frame = CGRectMake(x, y, f.size.width, f.size.height);
-
-    CGFloat ratio = (maxY > minY) ? ((y - minY) / (maxY - minY)) : 0.35;
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    [ud setBool:snapRight forKey:kPrefEdgeRight];
-    [ud setDouble:ratio forKey:kPrefYRatio];
-}
+    BOOL snapRight = YES;
+    CGFloat y = 0;
 
-@end
-
-@implementation ADFloatingWindow
-
-- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    UIView *hit = [super hitTest:point withEvent:event];
-    // Chỉ chặn chạm bên trong ADFloatingPanelView; mọi vùng khác đi xuyên xuống AnyDesk!
-    if (hit == self || hit == self.rootViewController.view) {
-        return nil;
-    }
-    return hit;
-}
-
-@end
-
-// ============================================================================
-// 7. OVERLAY LIFECYCLE MANAGER & LOGOS HOOKS
-// ============================================================================
-
-static ADFloatingWindow *gFloatingWindow = nil;
-
-static void ADHSetupFloatingWindowIfNeeded(void) {
-    if (gFloatingWindow) {
-        gFloatingWindow.hidden = NO;
-        return;
-    }
-
-    UIWindowScene *activeScene = nil;
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if ([scene isKindOfClass:[UIWindowScene class]] &&
-            scene.activationState == UISceneActivationStateForegroundActive) {
-            activeScene = (UIWindowScene *)scene;
-            break;
-        }
-    }
-    if (!activeScene) {
-        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-            if ([scene isKindOfClass:[UIWindowScene class]]) {
-                activeScene = (UIWindowScene *)scene;
-                break;
-            }
-        }
-    }
-
-    if (activeScene) {
-        gFloatingWindow = [[ADFloatingWindow alloc] initWithWindowScene:activeScene];
-        gFloatingWindow.frame = activeScene.coordinateSpace.bounds;
+    if (restoreSaved || !gPanelPositioned) {
+        snapRight = ([ud objectForKey:kPrefEdgeRight] != nil) ? [ud boolForKey:kPrefEdgeRight] : YES;
+        CGFloat yRatio = ([ud objectForKey:kPrefYRatio] != nil) ? [ud doubleForKey:kPrefYRatio] : 0.30;
+        CGFloat minY = safe.top + margin + 40.0;
+        CGFloat maxY = MAX(minY, bounds.size.height - safe.bottom - f.size.height - margin);
+        y = minY + (maxY - minY) * MAX(0.0, MIN(1.0, yRatio));
+        gPanelPositioned = YES;
     } else {
-        gFloatingWindow = [[ADFloatingWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+        snapRight = CGRectGetMidX(f) >= (bounds.size.width * 0.5);
+        CGFloat minY = safe.top + margin;
+        CGFloat maxY = MAX(minY, bounds.size.height - safe.bottom - f.size.height - margin);
+        y = MAX(minY, MIN(maxY, f.origin.y));
+        CGFloat ratio = (maxY > minY) ? ((y - minY) / (maxY - minY)) : 0.30;
+        [ud setBool:snapRight forKey:kPrefEdgeRight];
+        [ud setDouble:ratio forKey:kPrefYRatio];
     }
 
-    gFloatingWindow.windowLevel = UIWindowLevelStatusBar + 100.0;
-    gFloatingWindow.backgroundColor = [UIColor clearColor];
-    gFloatingWindow.rootViewController = [[ADFloatingRootVC alloc] init];
-    gFloatingWindow.hidden = NO;
-
-    ADHLog(@"[INIT] ADFloatingWindow attached on scene=%@", activeScene ? @"UIWindowScene" : @"UIScreen");
+    CGFloat x = snapRight ? (bounds.size.width - safe.right - f.size.width - margin) : (safe.left + margin);
+    gPanelView.frame = CGRectMake(x, y, f.size.width, f.size.height);
 }
+
+static void ADHAttachFloatingPanelIfNeeded(void) {
+    UIWindow *win = [[ADInputBridge shared] anyDeskMainWindow];
+    if (!win) return;
+
+    if (!gPanelView) {
+        gPanelView = [[ADFloatingPanelView alloc] init];
+        gPanelView.onSnapNeeded = ^{
+            UIWindow *w = (UIWindow *)gPanelView.superview;
+            if ([w isKindOfClass:[UIWindow class]]) {
+                ADHSnapPanelInWindow(w, NO);
+            }
+        };
+    }
+
+    if (gPanelView.superview != win) {
+        [gPanelView removeFromSuperview];
+        [win addSubview:gPanelView];
+        ADHSnapPanelInWindow(win, YES);
+        ADHLog(@"[INIT] ADFloatingPanelView attached directly to %@ (%@)",
+               NSStringFromClass([win class]), NSStringFromCGRect(win.bounds));
+    } else if (!gPanelPositioned) {
+        ADHSnapPanelInWindow(win, YES);
+    }
+
+    [win bringSubviewToFront:gPanelView];
+}
+
+// Giữ thanh nổi luôn nằm trên cùng & tự căn mép khi AnyDesk xoay ngang/dọc
+%hook UIWindow
+
+- (void)makeKeyAndVisible {
+    %orig;
+    if (self.windowLevel == UIWindowLevelNormal) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            ADHAttachFloatingPanelIfNeeded();
+        });
+    }
+}
+
+- (void)didAddSubview:(UIView *)subview {
+    %orig;
+    if (gPanelView && gPanelView.superview == self && subview != gPanelView) {
+        [self bringSubviewToFront:gPanelView];
+    }
+}
+
+- (void)layoutSubviews {
+    %orig;
+    if (gPanelView && gPanelView.superview == self) {
+        ADHSnapPanelInWindow(self, !gPanelPositioned);
+        [self bringSubviewToFront:gPanelView];
+    }
+}
+
+%end
 
 // Hook nhẹ UIResponder để tự động ghi nhận responder thực sự nhận bàn phím cứng của AnyDesk
 %hook UIResponder
@@ -1273,7 +1242,7 @@ static void ADHSetupFloatingWindowIfNeeded(void) {
 %end
 
 // ============================================================================
-// 8. CONSTRUCTOR (PROCESS GUARD + AUTO ATTACH)
+// 7. CONSTRUCTOR (PROCESS GUARD + AUTO ATTACH)
 // ============================================================================
 
 %ctor {
@@ -1294,8 +1263,8 @@ static void ADHSetupFloatingWindowIfNeeded(void) {
     %init;
 
     void (^attachSoon)(void) = ^{
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            ADHSetupFloatingWindowIfNeeded();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            ADHAttachFloatingPanelIfNeeded();
         });
     };
 
@@ -1306,14 +1275,14 @@ static void ADHSetupFloatingWindowIfNeeded(void) {
         attachSoon();
     }];
 
-    [[NSNotificationCenter defaultCenter] addObserverForName:UISceneDidActivateNotification
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeKeyNotification
                                                       object:nil
                                                        queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(NSNotification * _Nonnull note) {
         attachSoon();
     }];
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        ADHSetupFloatingWindowIfNeeded();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        ADHAttachFloatingPanelIfNeeded();
     });
 }
