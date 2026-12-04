@@ -171,6 +171,9 @@ static NSUInteger gADScrollOverrideTouches = 2;
 
 static BOOL gADLastScrollHitSubmitMouse = NO;
 static short gADLastSubmitMouseWheel = 0;
+static int gADLearnedCtrlCode = 0;
+static int gADLearnedCmdCode = 0;
+static int gADLastInjectedKeyCode = 0;
 
 @interface ADInputBridge : NSObject
 @property (nonatomic, weak) UIResponder *capturedInputResponder;
@@ -768,6 +771,32 @@ static short gADLastSubmitMouseWheel = 0;
     return NO;
 }
 
+- (UIView *)findBuiltInModifierButtonOnVC:(UIViewController *)remoteVC wantCmd:(BOOL)wantCmd {
+    if (!remoteVC) return nil;
+    SEL fnSel = NSSelectorFromString(@"adKeyboardFunctionView");
+    UIView *fnView = nil;
+    if ([remoteVC respondsToSelector:fnSel]) {
+        id v = ((id (*)(id, SEL))objc_msgSend)(remoteVC, fnSel);
+        if ([v isKindOfClass:[UIView class]]) fnView = (UIView *)v;
+    }
+    if (!fnView) return nil;
+
+    NSMutableArray<UIView *> *subs = [NSMutableArray array];
+    [self collectViewsIn:fnView into:subs];
+    for (UIView *v in subs) {
+        if (![v isKindOfClass:[UIButton class]]) continue;
+        UIButton *btn = (UIButton *)v;
+        NSString *title = (btn.currentTitle ?: [btn titleForState:UIControlStateNormal] ?: @"").lowercaseString;
+        if (!wantCmd && ([title isEqualToString:@"ctrl"] || [title containsString:@"ctrl"])) {
+            return btn;
+        }
+        if (wantCmd && ([title isEqualToString:@"cmd"] || [title isEqualToString:@"win"] || [title containsString:@"⌘"])) {
+            return btn;
+        }
+    }
+    return nil;
+}
+
 - (void)sendShortcutKeyCode:(UIKeyboardHIDUsage)keyCode
                       input:(NSString *)input
                   modifiers:(UIKeyModifierFlags)modifiers
@@ -791,56 +820,77 @@ static short gADLastSubmitMouseWheel = 0;
         }
     }
 
-    // Tier 1B (CHÍNH THỨC C++ CORE ANYDESK): Dùng ĐÚNG ivar drawing_area_ thật của RemoteDeskRenderViewController!
     id kbHelper = [self findKeyboardHelperOnVC:remoteVC];
     void *drawingArea = [self findDrawingAreaOnVC:remoteVC];
     SEL mapSel = NSSelectorFromString(@"mappedKeyCodeFrom:");
     SEL injectSel = NSSelectorFromString(@"injectKeyCode:onDrawingArea:isUp:");
     SEL procKeySel = NSSelectorFromString(@"processKey:isKeyUp:onDrawingArea:");
 
+    BOOL wantCtrl = (modifiers & UIKeyModifierControl) != 0;
+    BOOL wantCmd  = (modifiers & UIKeyModifierCommand) != 0;
+    BOOL hasMod   = (wantCtrl || wantCmd);
+
+    // Tier 1B (K:Core): Dùng KeyboardHelper.injectKeyCode + hỗ trợ giữ Ctrl/Cmd bằng
+    // (a) mã đã học được từ bàn phím AnyDesk, hoặc (b) gọi thẳng nút Ctrl/Cmd của ADKeyboardFunctionView,
+    // hoặc (c) gửi kèm processKey: với modifierFlags!
     if (self.keyDispatchMode == 0 && kbHelper && drawingArea != NULL &&
         [kbHelper respondsToSelector:mapSel] &&
         [kbHelper respondsToSelector:injectSel]) {
         int mappedMain = ((int (*)(id, SEL, NSInteger))objc_msgSend)(kbHelper, mapSel, (NSInteger)keyCode);
         int mappedMod = 0;
-        if (modifiers & UIKeyModifierControl) {
-            mappedMod = ((int (*)(id, SEL, NSInteger))objc_msgSend)(kbHelper, mapSel, (NSInteger)UIKeyboardHIDUsageKeyboardLeftControl);
-        } else if (modifiers & UIKeyModifierCommand) {
-            mappedMod = ((int (*)(id, SEL, NSInteger))objc_msgSend)(kbHelper, mapSel, (NSInteger)UIKeyboardHIDUsageKeyboardLeftGUI);
-        } else if (modifiers & UIKeyModifierShift) {
-            mappedMod = ((int (*)(id, SEL, NSInteger))objc_msgSend)(kbHelper, mapSel, (NSInteger)UIKeyboardHIDUsageKeyboardLeftShift);
-        } else if (modifiers & UIKeyModifierAlternate) {
-            mappedMod = ((int (*)(id, SEL, NSInteger))objc_msgSend)(kbHelper, mapSel, (NSInteger)UIKeyboardHIDUsageKeyboardLeftAlt);
+        if (wantCtrl) {
+            mappedMod = gADLearnedCtrlCode ?: ((int (*)(id, SEL, NSInteger))objc_msgSend)(kbHelper, mapSel, (NSInteger)UIKeyboardHIDUsageKeyboardLeftControl);
+        } else if (wantCmd) {
+            mappedMod = gADLearnedCmdCode ?: ((int (*)(id, SEL, NSInteger))objc_msgSend)(kbHelper, mapSel, (NSInteger)UIKeyboardHIDUsageKeyboardLeftGUI);
         }
 
-        if (mappedMain != 0) {
+        // Nếu mappedMod == 0 (như log v1.0.5: Ctrl=0, Cmd=0) -> thử tìm nút Ctrl/Cmd thật trong ADKeyboardFunctionView!
+        UIView *modBtn = (hasMod && mappedMod == 0) ? [self findBuiltInModifierButtonOnVC:remoteVC wantCmd:wantCmd] : nil;
+        SEL btnDownSel = NSSelectorFromString(@"keyboardBtnDownAction:");
+        SEL btnUpSel   = NSSelectorFromString(@"keyboardBtnAction:");
+
+        if (mappedMain != 0 && (!hasMod || mappedMod != 0 || modBtn != nil)) {
             @try {
                 if (mappedMod != 0) {
                     ((void (*)(id, SEL, int, void *, BOOL))objc_msgSend)(kbHelper, injectSel, mappedMod, drawingArea, NO);
+                } else if (modBtn && remoteVC && [remoteVC respondsToSelector:btnDownSel]) {
+                    ((void (*)(id, SEL, id))objc_msgSend)(remoteVC, btnDownSel, modBtn);
                 }
+
                 ((void (*)(id, SEL, int, void *, BOOL))objc_msgSend)(kbHelper, injectSel, mappedMain, drawingArea, NO);
 
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.045 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.055 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                     @try {
                         ((void (*)(id, SEL, int, void *, BOOL))objc_msgSend)(kbHelper, injectSel, mappedMain, drawingArea, YES);
                         if (mappedMod != 0) {
                             ((void (*)(id, SEL, int, void *, BOOL))objc_msgSend)(kbHelper, injectSel, mappedMod, drawingArea, YES);
+                        } else if (modBtn && remoteVC && [remoteVC respondsToSelector:btnUpSel]) {
+                            ((void (*)(id, SEL, id))objc_msgSend)(remoteVC, btnUpSel, modBtn);
                         }
-                    } @catch (NSException *ex) {
-                        ADHLog(@"[WARN] injectKeyCode UP exception: %@", ex.reason);
-                    }
-                    if (completion) completion(YES, [NSString stringWithFormat:@"Core %d+%d", mappedMod, mappedMain]);
+                    } @catch (NSException *ex) {}
+                    NSString *tag = mappedMod ? [NSString stringWithFormat:@"Core %d+%d", mappedMod, mappedMain]
+                                              : (modBtn ? [NSString stringWithFormat:@"Btn+%d", mappedMain]
+                                                        : [NSString stringWithFormat:@"Key %d", mappedMain]);
+                    if (completion) completion(YES, tag);
                 });
-                ADHLog(@"[KEY] KeyboardHelper.injectKeyCode mod=%d key=%d drawing_area_=%p", mappedMod, mappedMain, drawingArea);
                 return;
             } @catch (NSException *ex) {
-                ADHLog(@"[WARN] KeyboardHelper.injectKeyCode exception: %@", ex.reason);
+                ADHLog(@"[WARN] injectKeyCode exception: %@", ex.reason);
             }
         }
     }
 
-    // Tier 1C (Chế độ K:Proc hoặc fallback): gọi processKey:isKeyUp:onDrawingArea:
+    // Tier 1C (K:Proc hoặc tự động fallback khi Ctrl/Cmd chưa có mã):
+    // Gửi đầy đủ chuỗi processKey: (Modifier DOWN -> Key DOWN -> Key UP -> Modifier UP) bằng đúng drawing_area_!
     if (self.keyDispatchMode <= 1 && kbHelper && drawingArea != NULL && [kbHelper respondsToSelector:procKeySel]) {
+        ADHKeyProxy *modProxy = nil;
+        if (hasMod) {
+            modProxy = [[ADHKeyProxy alloc] init];
+            modProxy.keyCode = wantCmd ? UIKeyboardHIDUsageKeyboardLeftGUI : UIKeyboardHIDUsageKeyboardLeftControl;
+            modProxy.modifierFlags = modifiers;
+            modProxy.characters = @"";
+            modProxy.charactersIgnoringModifiers = @"";
+        }
         ADHKeyProxy *kProxy = [[ADHKeyProxy alloc] init];
         kProxy.keyCode = keyCode;
         kProxy.modifierFlags = modifiers;
@@ -848,10 +898,16 @@ static short gADLastSubmitMouseWheel = 0;
         kProxy.charactersIgnoringModifiers = input ?: @"";
 
         @try {
+            if (modProxy) {
+                ((void (*)(id, SEL, id, BOOL, void *))objc_msgSend)(kbHelper, procKeySel, (id)modProxy, NO, drawingArea);
+            }
             ((void (*)(id, SEL, id, BOOL, void *))objc_msgSend)(kbHelper, procKeySel, (id)kProxy, NO, drawingArea);
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.045 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.055 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 @try {
                     ((void (*)(id, SEL, id, BOOL, void *))objc_msgSend)(kbHelper, procKeySel, (id)kProxy, YES, drawingArea);
+                    if (modProxy) {
+                        ((void (*)(id, SEL, id, BOOL, void *))objc_msgSend)(kbHelper, procKeySel, (id)modProxy, YES, drawingArea);
+                    }
                 } @catch (NSException *ex) {}
                 if (completion) completion(YES, @"ProcKey");
             });
@@ -966,7 +1022,7 @@ static short gADLastSubmitMouseWheel = 0;
 }
 
 - (NSString *)dumpRuntimeHierarchy {
-    NSMutableString *out = [NSMutableString stringWithString:@"===== [AnyDeskHelper v1.0.5 Inspector] =====\n"];
+    NSMutableString *out = [NSMutableString stringWithString:@"===== [AnyDeskHelper v1.0.6 Inspector] =====\n"];
     UIWindow *mainWin = [self anyDeskMainWindow];
     UIViewController *topVC = [self topViewControllerFrom:mainWin.rootViewController];
     UIViewController *remoteVC = [self findRemoteDeskRenderVC];
@@ -978,6 +1034,34 @@ static short gADLastSubmitMouseWheel = 0;
     [out appendFormat:@"KBHelper      : %@ (%p)\n", NSStringFromClass([kbHelper class]), kbHelper];
     [out appendFormat:@"drawing_area_ : %p\n", drawingArea];
     [out appendFormat:@"lastWheel     : %d (hitSubmit=%d)\n", (int)gADLastSubmitMouseWheel, gADLastScrollHitSubmitMouse];
+    [out appendFormat:@"lastKeyCode   : %d (learnedCtrl=%d learnedCmd=%d)\n", gADLastInjectedKeyCode, gADLearnedCtrlCode, gADLearnedCmdCode];
+
+    if (remoteVC) {
+        BOOL leftOk = [remoteVC respondsToSelector:NSSelectorFromString(@"leftInputAllowed")]
+            ? ((BOOL (*)(id, SEL))objc_msgSend)(remoteVC, NSSelectorFromString(@"leftInputAllowed")) : NO;
+        int tMode = [remoteVC respondsToSelector:NSSelectorFromString(@"touchMode")]
+            ? ((int (*)(id, SEL))objc_msgSend)(remoteVC, NSSelectorFromString(@"touchMode")) : -1;
+        CGPoint tp = [self activeRemotePointerPointOnVC:remoteVC];
+        [out appendFormat:@"SessionState  : leftInputAllowed=%d touchMode=%d ptr=(%.1f,%.1f)\n", leftOk, tMode, tp.x, tp.y];
+
+        // Dump ADKeyboardFunctionView buttons (để biết chính xác tên & tag nút Ctrl/Cmd của AnyDesk!)
+        SEL fnSel = NSSelectorFromString(@"adKeyboardFunctionView");
+        if ([remoteVC respondsToSelector:fnSel]) {
+            UIView *fnV = ((id (*)(id, SEL))objc_msgSend)(remoteVC, fnSel);
+            if ([fnV isKindOfClass:[UIView class]]) {
+                [out appendString:@"\n--- ADKeyboardFunctionView Buttons ---\n"];
+                NSMutableArray<UIView *> *subs = [NSMutableArray array];
+                [self collectViewsIn:fnV into:subs];
+                for (UIView *sv in subs) {
+                    if ([sv isKindOfClass:[UIButton class]]) {
+                        UIButton *b = (UIButton *)sv;
+                        [out appendFormat:@"  %@ tag=%ld title='%@'\n",
+                         NSStringFromClass([b class]), (long)b.tag, b.currentTitle ?: [b titleForState:UIControlStateNormal] ?: @""];
+                    }
+                }
+            }
+        }
+    }
 
     if (kbHelper && [kbHelper respondsToSelector:NSSelectorFromString(@"mappedKeyCodeFrom:")]) {
         SEL mapSel = NSSelectorFromString(@"mappedKeyCodeFrom:");
@@ -1667,6 +1751,9 @@ static void (*gOrigInjectKeyCode)(id, SEL, int, void *, BOOL) = NULL;
 static void ADH_injectKeyCode(id self, SEL _cmd, int code, void *area, BOOL isUp) {
     [ADInputBridge shared].capturedKeyboardHelper = self;
     if (area != NULL) [ADInputBridge shared].capturedDrawingArea = area;
+    if (!isUp && code != 0) {
+        gADLastInjectedKeyCode = code;
+    }
     if (gOrigInjectKeyCode) gOrigInjectKeyCode(self, _cmd, code, area, isUp);
 }
 
