@@ -47,6 +47,10 @@ static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
 @end
 
 @implementation ADHKeyProxy
+- (BOOL)isKindOfClass:(Class)aClass {
+    if (aClass == [UIKey class]) return YES;
+    return [super isKindOfClass:aClass];
+}
 @end
 
 @interface ADHPressProxy : NSObject
@@ -89,8 +93,18 @@ static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
 @end
 
 // ============================================================================
-// 3. SYNTHETIC TWO-FINGER PAN PROXY FOR MOUSE-WHEEL SCROLLING
+// 3. REAL UIPanGestureRecognizer OVERRIDE + PROXY FOR ANYDESK handleScroll:
+//    Cho phép truyền ĐÚNG pointer self.scrollRecognizer thật vào
+//    -[RemoteDeskRenderViewController handleScroll:] để vượt qua mọi check pointer!
 // ============================================================================
+
+static BOOL gADScrollOverrideActive = NO;
+static __weak UIPanGestureRecognizer *gADScrollOverrideTarget = nil;
+static UIGestureRecognizerState gADScrollOverrideState = UIGestureRecognizerStatePossible;
+static CGPoint gADScrollOverrideTranslation = {0, 0};
+static CGPoint gADScrollOverrideVelocity = {0, 0};
+static CGPoint gADScrollOverrideLocation = {0, 0};
+static NSUInteger gADScrollOverrideTouches = 2;
 
 @interface ADHScrollPanProxy : NSObject
 @property (nonatomic, weak) UIPanGestureRecognizer *realGesture;
@@ -158,13 +172,19 @@ static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
 @interface ADInputBridge : NSObject
 @property (nonatomic, weak) UIResponder *capturedInputResponder;
 @property (nonatomic, weak) UIPanGestureRecognizer *capturedScrollPan;
+@property (nonatomic, weak) UIViewController *activeRemoteVC;
+@property (nonatomic, weak) UIPanGestureRecognizer *activeHoldGesture;
+@property (nonatomic, assign) CGPoint activeHoldTranslation;
 @property (nonatomic, strong) ADHScrollPanProxy *activeHoldProxy;
 @property (nonatomic, assign) BOOL invertScroll;
 @property (nonatomic, assign) BOOL useCommandModifier;
+@property (nonatomic, assign) BOOL usePressesKeyMode;
 
 + (instancetype)shared;
 - (UIWindow *)anyDeskMainWindow;
+- (UIViewController *)findRemoteDeskRenderVC;
 - (UIView *)findRemoteCanvasView;
+- (UIPanGestureRecognizer *)findAnyDeskScrollGestureOnVC:(UIViewController *)remoteVC outView:(UIView * _Nullable * _Nullable)outView;
 - (UIPanGestureRecognizer *)findTwoFingerPanGestureOnCanvas:(UIView * _Nullable * _Nullable)outView;
 
 // Keyboard shortcuts
@@ -179,7 +199,7 @@ static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
 - (void)stepContinuousScrollUp:(BOOL)scrollUp;
 - (void)endContinuousScroll;
 
-// Runtime inspection dump -> os_log
+// Runtime inspection dump -> os_log + clipboard
 - (NSString *)dumpRuntimeHierarchy;
 @end
 
@@ -232,6 +252,62 @@ static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
         return [self topViewControllerFrom:[(UITabBarController *)vc selectedViewController]];
     }
     return vc;
+}
+
+- (UIViewController *)findRemoteDeskRenderVC {
+    UIWindow *mainWin = [self anyDeskMainWindow];
+    UIViewController *topVC = [self topViewControllerFrom:mainWin.rootViewController];
+    Class remoteCls = NSClassFromString(@"RemoteDeskRenderViewController");
+    if (topVC && remoteCls && [topVC isKindOfClass:remoteCls]) {
+        self.activeRemoteVC = topVC;
+        return topVC;
+    }
+    if (topVC && [NSStringFromClass([topVC class]) containsString:@"RemoteDeskRender"]) {
+        self.activeRemoteVC = topVC;
+        return topVC;
+    }
+    if (self.activeRemoteVC && self.activeRemoteVC.viewIfLoaded.window) {
+        return self.activeRemoteVC;
+    }
+    return nil;
+}
+
+- (UIPanGestureRecognizer *)findAnyDeskScrollGestureOnVC:(UIViewController *)remoteVC outView:(UIView **)outView {
+    if (!remoteVC) return nil;
+
+    // 1. Ưu tiên lấy đúng property -[RemoteDeskRenderViewController scrollRecognizer]
+    SEL scrollRecSel = NSSelectorFromString(@"scrollRecognizer");
+    if ([remoteVC respondsToSelector:scrollRecSel]) {
+        id rec = ((id (*)(id, SEL))objc_msgSend)(remoteVC, scrollRecSel);
+        if ([rec isKindOfClass:[UIPanGestureRecognizer class]]) {
+            UIPanGestureRecognizer *pan = (UIPanGestureRecognizer *)rec;
+            if (outView) *outView = pan.view ?: remoteVC.view;
+            return pan;
+        }
+    }
+
+    // 2. Quét ControlsView / subviews tìm đúng UIPanGestureRecognizer có action handleScroll:
+    NSMutableArray<UIView *> *allViews = [NSMutableArray array];
+    [self collectViewsIn:remoteVC.view into:allViews];
+    UIPanGestureRecognizer *enabledMatch = nil;
+    UIPanGestureRecognizer *anyMatch = nil;
+
+    for (UIView *v in allViews) {
+        for (UIGestureRecognizer *gr in v.gestureRecognizers) {
+            if (![gr isKindOfClass:[UIPanGestureRecognizer class]]) continue;
+            NSArray<NSDictionary *> *targets = [self extractTargetsFromGesture:gr];
+            for (NSDictionary *d in targets) {
+                if ([d[@"action"] isEqualToString:@"handleScroll:"]) {
+                    if (gr.enabled && !enabledMatch) enabledMatch = (UIPanGestureRecognizer *)gr;
+                    if (!anyMatch) anyMatch = (UIPanGestureRecognizer *)gr;
+                }
+            }
+        }
+    }
+
+    UIPanGestureRecognizer *picked = enabledMatch ?: anyMatch;
+    if (picked && outView) *outView = picked.view ?: remoteVC.view;
+    return picked;
 }
 
 - (UIResponder *)findFirstResponderInView:(UIView *)view {
@@ -455,44 +531,60 @@ static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
     return dir * kADScrollStepPixels;
 }
 
+- (BOOL)dispatchHandleScrollOnVC:(UIViewController *)remoteVC
+                         gesture:(UIPanGestureRecognizer *)scrollRec
+                           state:(UIGestureRecognizerState)state
+                     translation:(CGPoint)translation
+                        velocity:(CGPoint)velocity {
+    if (!remoteVC || !scrollRec) return NO;
+    SEL handleScrollSel = NSSelectorFromString(@"handleScroll:");
+    if (![remoteVC respondsToSelector:handleScrollSel]) return NO;
+
+    UIView *v = scrollRec.view ?: remoteVC.view;
+    CGPoint center = v ? CGPointMake(CGRectGetMidX(v.bounds), CGRectGetMidY(v.bounds)) : CGPointMake(195, 422);
+
+    gADScrollOverrideTarget = scrollRec;
+    gADScrollOverrideState = state;
+    gADScrollOverrideTranslation = translation;
+    gADScrollOverrideVelocity = velocity;
+    gADScrollOverrideLocation = center;
+    gADScrollOverrideTouches = MAX((NSUInteger)2, scrollRec.minimumNumberOfTouches);
+    gADScrollOverrideActive = YES;
+
+    @try {
+        ((void (*)(id, SEL, id))objc_msgSend)(remoteVC, handleScrollSel, scrollRec);
+    } @catch (NSException *ex) {
+        ADHLog(@"[WARN] handleScroll: exception: %@", ex.reason);
+    } @finally {
+        gADScrollOverrideActive = NO;
+        gADScrollOverrideTarget = nil;
+    }
+    return YES;
+}
+
 - (void)sendSingleScrollUp:(BOOL)scrollUp {
     CGFloat deltaY = [self signedDeltaForScrollUp:scrollUp];
 
-    // Tier 1: Direct AnyDesk selector nếu đã cấu hình
+    // Tier 1: Direct custom selector nếu cấu hình
     if ([self tryDirectCustomScrollDelta:deltaY]) {
         ADHLog(@"[SCROLL] Tier1 direct selector delta=%.1f", deltaY);
         return;
     }
 
-    // Tier 2: 2-finger UIPanGestureRecognizer proxy trên remote canvas
-    UIView *canvasView = nil;
-    UIPanGestureRecognizer *pan = [self findTwoFingerPanGestureOnCanvas:&canvasView];
-    if (pan && canvasView) {
-        ADHScrollPanProxy *proxy = [[ADHScrollPanProxy alloc] init];
-        proxy.realGesture = pan;
-        proxy.targetView = canvasView;
-        proxy.numberOfTouches = MAX((NSUInteger)2, pan.minimumNumberOfTouches);
-        proxy.anchorPoint = CGPointMake(CGRectGetMidX(canvasView.bounds), CGRectGetMidY(canvasView.bounds));
-
-        proxy.state = UIGestureRecognizerStateBegan;
-        proxy.translation = CGPointZero;
-        proxy.velocity = CGPointZero;
-        BOOL ok = [self invokeGestureTargets:pan withProxy:proxy];
-
-        if (ok) {
-            proxy.state = UIGestureRecognizerStateChanged;
-            proxy.translation = CGPointMake(0, deltaY);
-            proxy.velocity = CGPointMake(0, deltaY * 14.0);
-            [self invokeGestureTargets:pan withProxy:proxy];
-
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.03 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                proxy.state = UIGestureRecognizerStateEnded;
-                proxy.velocity = CGPointZero;
-                [self invokeGestureTargets:pan withProxy:proxy];
-            });
-            ADHLog(@"[SCROLL] Tier2 2-finger pan proxy delta=%.1f on %@", deltaY, NSStringFromClass([canvasView class]));
-            return;
-        }
+    // Tier 2 (CHÍNH THỨC CHO ANYDESK): Gọi thẳng -[RemoteDeskRenderViewController handleScroll:]
+    // bằng chính pointer scrollRecognizer thật của AnyDesk!
+    UIViewController *remoteVC = [self findRemoteDeskRenderVC];
+    UIView *scrollView = nil;
+    UIPanGestureRecognizer *scrollRec = [self findAnyDeskScrollGestureOnVC:remoteVC outView:&scrollView];
+    if (remoteVC && scrollRec) {
+        [self dispatchHandleScrollOnVC:remoteVC gesture:scrollRec state:UIGestureRecognizerStateBegan translation:CGPointZero velocity:CGPointZero];
+        [self dispatchHandleScrollOnVC:remoteVC gesture:scrollRec state:UIGestureRecognizerStateChanged translation:CGPointMake(0, deltaY) velocity:CGPointMake(0, deltaY * 14.0)];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.03 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self dispatchHandleScrollOnVC:remoteVC gesture:scrollRec state:UIGestureRecognizerStateEnded translation:CGPointMake(0, deltaY) velocity:CGPointZero];
+        });
+        ADHLog(@"[SCROLL] Direct RemoteDeskRenderViewController.handleScroll: delta=%.1f (minTouches=%lu)",
+               deltaY, (unsigned long)scrollRec.minimumNumberOfTouches);
+        return;
     }
 
     // Tier 3: Fallback cuộn UIScrollView hoặc gửi phím Up/Down Arrow
@@ -506,10 +598,8 @@ static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
         return;
     }
 
-    // Fallback cuối: gửi phím mũi tên Up / Down
     UIKeyboardHIDUsage arrow = scrollUp ? UIKeyboardHIDUsageKeyboardUpArrow : UIKeyboardHIDUsageKeyboardDownArrow;
-    [self sendShortcutKeyCode:arrow input:@"" modifiers:0 completion:nil];
-    ADHLog(@"[SCROLL] Tier4 arrow-key fallback (%@)", scrollUp ? @"UP" : @"DOWN");
+    [self sendShortcutKeyCode:arrow input:(scrollUp ? UIKeyInputUpArrow : UIKeyInputDownArrow) modifiers:0 completion:nil];
 }
 
 - (void)beginContinuousScrollUp:(BOOL)scrollUp {
@@ -518,23 +608,15 @@ static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
     CGFloat deltaY = [self signedDeltaForScrollUp:scrollUp];
     if ([self tryDirectCustomScrollDelta:deltaY]) return;
 
-    UIView *canvasView = nil;
-    UIPanGestureRecognizer *pan = [self findTwoFingerPanGestureOnCanvas:&canvasView];
-    if (pan && canvasView) {
-        ADHScrollPanProxy *proxy = [[ADHScrollPanProxy alloc] init];
-        proxy.realGesture = pan;
-        proxy.targetView = canvasView;
-        proxy.numberOfTouches = MAX((NSUInteger)2, pan.minimumNumberOfTouches);
-        proxy.anchorPoint = CGPointMake(CGRectGetMidX(canvasView.bounds), CGRectGetMidY(canvasView.bounds));
-        proxy.state = UIGestureRecognizerStateBegan;
-        proxy.translation = CGPointZero;
-        proxy.velocity = CGPointZero;
-
-        if ([self invokeGestureTargets:pan withProxy:proxy]) {
-            self.activeHoldProxy = proxy;
-            [self stepContinuousScrollUp:scrollUp];
-            return;
-        }
+    UIViewController *remoteVC = [self findRemoteDeskRenderVC];
+    UIView *scrollView = nil;
+    UIPanGestureRecognizer *scrollRec = [self findAnyDeskScrollGestureOnVC:remoteVC outView:&scrollView];
+    if (remoteVC && scrollRec) {
+        self.activeHoldGesture = scrollRec;
+        self.activeHoldTranslation = CGPointZero;
+        [self dispatchHandleScrollOnVC:remoteVC gesture:scrollRec state:UIGestureRecognizerStateBegan translation:CGPointZero velocity:CGPointZero];
+        [self stepContinuousScrollUp:scrollUp];
+        return;
     }
 
     [self sendSingleScrollUp:scrollUp];
@@ -542,25 +624,33 @@ static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
 
 - (void)stepContinuousScrollUp:(BOOL)scrollUp {
     CGFloat deltaY = [self signedDeltaForScrollUp:scrollUp];
-    if (self.activeHoldProxy && self.activeHoldProxy.realGesture) {
-        ADHScrollPanProxy *proxy = self.activeHoldProxy;
-        proxy.state = UIGestureRecognizerStateChanged;
-        // Cộng dồn translation (nếu handler của AnyDesk gọi setTranslation:CGPointZero, translation sẽ tự reset = 0)
-        proxy.translation = CGPointMake(0, proxy.translation.y + deltaY);
-        proxy.velocity = CGPointMake(0, deltaY * 14.0);
-        [self invokeGestureTargets:proxy.realGesture withProxy:proxy];
+    UIViewController *remoteVC = [self findRemoteDeskRenderVC];
+    if (remoteVC && self.activeHoldGesture) {
+        CGPoint nextTrans = CGPointMake(0, self.activeHoldTranslation.y + deltaY);
+        self.activeHoldTranslation = nextTrans;
+        [self dispatchHandleScrollOnVC:remoteVC
+                               gesture:self.activeHoldGesture
+                                 state:UIGestureRecognizerStateChanged
+                           translation:nextTrans
+                              velocity:CGPointMake(0, deltaY * 14.0)];
+        // Nếu handleScroll: gọi setTranslation:CGPointZero bên trong, đồng bộ lại
+        self.activeHoldTranslation = gADScrollOverrideTranslation;
         return;
     }
     [self sendSingleScrollUp:scrollUp];
 }
 
 - (void)endContinuousScroll {
-    if (self.activeHoldProxy && self.activeHoldProxy.realGesture) {
-        ADHScrollPanProxy *proxy = self.activeHoldProxy;
-        proxy.state = UIGestureRecognizerStateEnded;
-        proxy.velocity = CGPointZero;
-        [self invokeGestureTargets:proxy.realGesture withProxy:proxy];
+    UIViewController *remoteVC = [self findRemoteDeskRenderVC];
+    if (remoteVC && self.activeHoldGesture) {
+        [self dispatchHandleScrollOnVC:remoteVC
+                               gesture:self.activeHoldGesture
+                                 state:UIGestureRecognizerStateEnded
+                           translation:self.activeHoldTranslation
+                              velocity:CGPointZero];
     }
+    self.activeHoldGesture = nil;
+    self.activeHoldTranslation = CGPointZero;
     self.activeHoldProxy = nil;
 }
 
@@ -616,9 +706,10 @@ static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
                   modifiers:(UIKeyModifierFlags)modifiers
                  completion:(void (^)(BOOL handled, NSString *route))completion {
     UIWindow *mainWin = [self anyDeskMainWindow];
+    UIViewController *remoteVC = [self findRemoteDeskRenderVC];
     NSArray<UIResponder *> *chain = [self buildResponderChain];
 
-    // Tier 1: Direct AnyDesk selector nếu người dùng cấu hình
+    // Tier 1: Direct AnyDesk selector nếu cấu hình
     if (kADCustomKeySelector.length > 0) {
         SEL sel = NSSelectorFromString(kADCustomKeySelector);
         for (UIResponder *r in chain) {
@@ -633,16 +724,31 @@ static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
         }
     }
 
-    // Tier 2: Match UIKeyCommand đã đăng ký trong responder chain của AnyDesk
-    if ([self tryInvokeMatchingKeyCommand:input modifiers:modifiers inChain:chain]) {
-        if (completion) completion(YES, @"UIKeyCommand");
-        return;
+    // Tier 2 (CHÍNH THỨC CHO ANYDESK): Gọi thẳng -[RemoteDeskRenderViewController keyEvent:(UIKeyCommand *)]
+    // (đúng kiến trúc KeyboardInputDetector -> keyEvent: của AnyDesk!)
+    SEL keyEventSel = NSSelectorFromString(@"keyEvent:");
+    if (!self.usePressesKeyMode && remoteVC && [remoteVC respondsToSelector:keyEventSel] && input.length > 0) {
+        UIKeyCommand *realCmd = [UIKeyCommand commandWithTitle:@""
+                                                         image:nil
+                                                        action:keyEventSel
+                                                         input:input
+                                                 modifierFlags:modifiers
+                                                  propertyList:nil];
+        @try {
+            ((void (*)(id, SEL, id))objc_msgSend)(remoteVC, keyEventSel, realCmd);
+            ADHLog(@"[KEY] Called RemoteDeskRenderViewController.keyEvent: input='%@' mods=0x%lx",
+                   input, (unsigned long)modifiers);
+            if (completion) completion(YES, @"keyEvent:");
+            return;
+        } @catch (NSException *ex) {
+            ADHLog(@"[WARN] RemoteDeskRenderViewController.keyEvent: exception: %@", ex.reason);
+        }
     }
 
-    // Tier 3: Dispatch synthetic UIPress + UIKey vào pressesBegan:/pressesEnded:
-    UIResponder *targetResponder = chain.firstObject;
+    // Tier 3 (Chế độ K:Press hoặc fallback): Gửi synthetic UIPress + UIKey thẳng vào RemoteDeskRenderViewController
+    UIResponder *targetResponder = remoteVC ?: chain.firstObject;
     if (!targetResponder) {
-        ADHLog(@"[KEY] Không tìm thấy UIResponder đang hoạt động.");
+        ADHLog(@"[KEY] Không tìm thấy RemoteDeskRenderViewController / UIResponder.");
         if (completion) completion(NO, @"no-responder");
         return;
     }
@@ -700,7 +806,7 @@ static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
 
         ADHLog(@"[KEY] Dispatched UIPress keyCode=0x%lx mods=0x%lx -> %@",
                (long)keyCode, (unsigned long)modifiers, NSStringFromClass([targetResponder class]));
-        if (completion) completion(YES, NSStringFromClass([targetResponder class]));
+        if (completion) completion(YES, @"presses:");
     });
 }
 
@@ -846,6 +952,7 @@ static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
 @property (nonatomic, strong) UIStackView *expandedStack;
 @property (nonatomic, strong) UIButton *modToggleBtn;
 @property (nonatomic, strong) UIButton *invertBtn;
+@property (nonatomic, strong) UIButton *keyModeBtn;
 @property (nonatomic, strong) UILabel *toastLabel;
 @property (nonatomic, strong) NSTimer *scrollHoldTimer;
 @property (nonatomic, assign) BOOL holdingScrollUp;
@@ -978,17 +1085,23 @@ static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
     [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[btnAll, btnEsc] height:29]];
     [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[btnTab, btnEnter] height:29]];
 
-    // Utility row: Invert Scroll + Runtime Inspector dump
-    self.invertBtn = [self makeButtonWithTitle:[ADInputBridge shared].invertScroll ? @"⇅ Đảo" : @"⇅ Chuẩn"
-                                       bgAlpha:0.10
+    // Utility row: Invert Scroll + Key Dispatch Mode (K:Cmd / K:Prs) + Inspector
+    self.invertBtn = [self makeButtonWithTitle:[ADInputBridge shared].invertScroll ? @"⇅Đảo" : @"⇅"
+                                       bgAlpha:0.12
                                         action:@selector(toggleInvertScroll)];
     self.invertBtn.titleLabel.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightMedium];
 
+    self.keyModeBtn = [self makeButtonWithTitle:[ADInputBridge shared].usePressesKeyMode ? @"K:Prs" : @"K:Cmd"
+                                        bgAlpha:0.12
+                                         action:@selector(toggleKeyMode)];
+    self.keyModeBtn.titleLabel.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightSemibold];
+
     UIButton *inspectBtn = [self makeButtonWithTitle:@"🔍" bgAlpha:0.10 action:@selector(tapInspect)];
-    UIStackView *utilRow = [[UIStackView alloc] initWithArrangedSubviews:@[self.invertBtn, inspectBtn]];
+    UIStackView *utilRow = [[UIStackView alloc] initWithArrangedSubviews:@[self.invertBtn, self.keyModeBtn, inspectBtn]];
     utilRow.axis = UILayoutConstraintAxisHorizontal;
-    utilRow.spacing = 5.0;
-    [inspectBtn.widthAnchor constraintEqualToConstant:30].active = YES;
+    utilRow.spacing = 4.0;
+    [self.invertBtn.widthAnchor constraintEqualToConstant:28].active = YES;
+    [inspectBtn.widthAnchor constraintEqualToConstant:24].active = YES;
     [utilRow.heightAnchor constraintEqualToConstant:24].active = YES;
     [self.expandedStack addArrangedSubview:utilRow];
 }
@@ -1074,7 +1187,7 @@ static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
 - (void)tapCut       { [self sendKey:UIKeyboardHIDUsageKeyboardX input:@"x" mods:[self activePrimaryModifier] label:@"Cut"]; }
 - (void)tapUndo      { [self sendKey:UIKeyboardHIDUsageKeyboardZ input:@"z" mods:[self activePrimaryModifier] label:@"Undo"]; }
 - (void)tapSelectAll { [self sendKey:UIKeyboardHIDUsageKeyboardA input:@"a" mods:[self activePrimaryModifier] label:@"Select All"]; }
-- (void)tapEsc       { [self sendKey:UIKeyboardHIDUsageKeyboardEscape input:@"\x1b" mods:0 label:@"Esc"]; }
+- (void)tapEsc       { [self sendKey:UIKeyboardHIDUsageKeyboardEscape input:UIKeyInputEscape mods:0 label:@"Esc"]; }
 - (void)tapTab       { [self sendKey:UIKeyboardHIDUsageKeyboardTab input:@"\t" mods:0 label:@"Tab"]; }
 - (void)tapEnter     { [self sendKey:UIKeyboardHIDUsageKeyboardReturnOrEnter input:@"\r" mods:0 label:@"Enter"]; }
 
@@ -1092,8 +1205,16 @@ static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
     ADInputBridge *b = [ADInputBridge shared];
     b.invertScroll = !b.invertScroll;
     [[NSUserDefaults standardUserDefaults] setBool:b.invertScroll forKey:kPrefInvertScroll];
-    [self.invertBtn setTitle:(b.invertScroll ? @"⇅ Đảo" : @"⇅ Chuẩn") forState:UIControlStateNormal];
+    [self.invertBtn setTitle:(b.invertScroll ? @"⇅Đảo" : @"⇅") forState:UIControlStateNormal];
     [self showFeedbackText:b.invertScroll ? @"Đảo cuộn" : @"Cuộn chuẩn"];
+}
+
+- (void)toggleKeyMode {
+    [self.haptic impactOccurred];
+    ADInputBridge *b = [ADInputBridge shared];
+    b.usePressesKeyMode = !b.usePressesKeyMode;
+    [self.keyModeBtn setTitle:(b.usePressesKeyMode ? @"K:Prs" : @"K:Cmd") forState:UIControlStateNormal];
+    [self showFeedbackText:b.usePressesKeyMode ? @"UIPress Mode" : @"keyEvent Mode"];
 }
 
 - (void)tapInspect {
@@ -1331,6 +1452,13 @@ static void ADHSwizzle(Class cls, SEL origSel, SEL swizSel) {
 
 @interface UIPanGestureRecognizer (ADHScrollCapture)
 - (void)adh_setMinimumNumberOfTouches:(NSUInteger)minTouches;
+- (UIGestureRecognizerState)adh_state;
+- (CGPoint)adh_translationInView:(UIView *)view;
+- (void)adh_setTranslation:(CGPoint)translation inView:(UIView *)view;
+- (CGPoint)adh_velocityInView:(UIView *)view;
+- (CGPoint)adh_locationInView:(UIView *)view;
+- (CGPoint)adh_locationOfTouch:(NSUInteger)touchIndex inView:(UIView *)view;
+- (NSUInteger)adh_numberOfTouches;
 @end
 
 @implementation UIPanGestureRecognizer (ADHScrollCapture)
@@ -1339,8 +1467,58 @@ static void ADHSwizzle(Class cls, SEL origSel, SEL swizSel) {
     [self adh_setMinimumNumberOfTouches:minTouches];
     if (minTouches == 2 && ![self.view isKindOfClass:[UIScrollView class]]) {
         [ADInputBridge shared].capturedScrollPan = self;
-        ADHLog(@"[HOOK] Captured 2-finger UIPanGestureRecognizer on %@", NSStringFromClass([self.view class]));
     }
+}
+
+- (UIGestureRecognizerState)adh_state {
+    if (gADScrollOverrideActive && self == gADScrollOverrideTarget) {
+        return gADScrollOverrideState;
+    }
+    return [self adh_state];
+}
+
+- (CGPoint)adh_translationInView:(UIView *)view {
+    if (gADScrollOverrideActive && self == gADScrollOverrideTarget) {
+        return gADScrollOverrideTranslation;
+    }
+    return [self adh_translationInView:view];
+}
+
+- (void)adh_setTranslation:(CGPoint)translation inView:(UIView *)view {
+    if (gADScrollOverrideActive && self == gADScrollOverrideTarget) {
+        gADScrollOverrideTranslation = translation;
+        return;
+    }
+    [self adh_setTranslation:translation inView:view];
+}
+
+- (CGPoint)adh_velocityInView:(UIView *)view {
+    if (gADScrollOverrideActive && self == gADScrollOverrideTarget) {
+        return gADScrollOverrideVelocity;
+    }
+    return [self adh_velocityInView:view];
+}
+
+- (CGPoint)adh_locationInView:(UIView *)view {
+    if (gADScrollOverrideActive && self == gADScrollOverrideTarget) {
+        return gADScrollOverrideLocation;
+    }
+    return [self adh_locationInView:view];
+}
+
+- (CGPoint)adh_locationOfTouch:(NSUInteger)touchIndex inView:(UIView *)view {
+    if (gADScrollOverrideActive && self == gADScrollOverrideTarget) {
+        CGFloat dx = (touchIndex == 0) ? -22.0 : (touchIndex == 1 ? 22.0 : 0.0);
+        return CGPointMake(gADScrollOverrideLocation.x + dx, gADScrollOverrideLocation.y);
+    }
+    return [self adh_locationOfTouch:touchIndex inView:view];
+}
+
+- (NSUInteger)adh_numberOfTouches {
+    if (gADScrollOverrideActive && self == gADScrollOverrideTarget) {
+        return gADScrollOverrideTouches;
+    }
+    return [self adh_numberOfTouches];
 }
 
 @end
@@ -1381,6 +1559,13 @@ static void ADHConstructor(void) {
         ADHSwizzle([UIViewController class], @selector(viewDidAppear:), @selector(adh_viewDidAppear:));
         ADHSwizzle([UIResponder class], @selector(pressesBegan:withEvent:), @selector(adh_pressesBegan:withEvent:));
         ADHSwizzle([UIPanGestureRecognizer class], @selector(setMinimumNumberOfTouches:), @selector(adh_setMinimumNumberOfTouches:));
+        ADHSwizzle([UIPanGestureRecognizer class], @selector(state), @selector(adh_state));
+        ADHSwizzle([UIPanGestureRecognizer class], @selector(translationInView:), @selector(adh_translationInView:));
+        ADHSwizzle([UIPanGestureRecognizer class], @selector(setTranslation:inView:), @selector(adh_setTranslation:inView:));
+        ADHSwizzle([UIPanGestureRecognizer class], @selector(velocityInView:), @selector(adh_velocityInView:));
+        ADHSwizzle([UIPanGestureRecognizer class], @selector(locationInView:), @selector(adh_locationInView:));
+        ADHSwizzle([UIPanGestureRecognizer class], @selector(locationOfTouch:inView:), @selector(adh_locationOfTouch:inView:));
+        ADHSwizzle([UIPanGestureRecognizer class], @selector(numberOfTouches), @selector(adh_numberOfTouches));
 
         dispatch_async(dispatch_get_main_queue(), ^{
             ADHStartWatchdogTimer();
