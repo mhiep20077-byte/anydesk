@@ -706,8 +706,25 @@ static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
 
 #pragma mark - Built-in Runtime Hierarchy & Gesture Inspector
 
+- (void)appendMethodsOfClass:(Class)cls into:(NSMutableString *)out limit:(int)limit {
+    if (!cls) return;
+    unsigned int mCount = 0;
+    Method *methods = class_copyMethodList(cls, &mCount);
+    [out appendFormat:@"  Methods of %@ (%u):\n", NSStringFromClass(cls), mCount];
+    int printed = 0;
+    if (methods) {
+        for (unsigned int i = 0; i < mCount && printed < limit; i++) {
+            const char *selName = sel_getName(method_getName(methods[i]));
+            const char *enc = method_getTypeEncoding(methods[i]) ?: "";
+            [out appendFormat:@"    - %s [%s]\n", selName, enc];
+            printed++;
+        }
+        free(methods);
+    }
+}
+
 - (NSString *)dumpRuntimeHierarchy {
-    NSMutableString *out = [NSMutableString stringWithString:@"\n===== [AnyDeskHelper Runtime Inspector] =====\n"];
+    NSMutableString *out = [NSMutableString stringWithString:@"===== [AnyDeskHelper v1.0.2 Inspector] =====\n"];
     UIWindow *mainWin = [self anyDeskMainWindow];
     UIViewController *topVC = [self topViewControllerFrom:mainWin.rootViewController];
     UIView *canvas = [self findRemoteCanvasView];
@@ -715,19 +732,25 @@ static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
 
     [out appendFormat:@"BundleID : %@\n", NSBundle.mainBundle.bundleIdentifier];
     [out appendFormat:@"MainWin  : %@ (%@)\n", NSStringFromClass([mainWin class]), NSStringFromCGRect(mainWin.bounds)];
+    [out appendFormat:@"RootVC   : %@\n", NSStringFromClass([mainWin.rootViewController class])];
     [out appendFormat:@"TopVC    : %@\n", NSStringFromClass([topVC class])];
     [out appendFormat:@"FirstResp: %@\n", NSStringFromClass([fr class])];
     [out appendFormat:@"Canvas   : %@ (layer=%@)\n", NSStringFromClass([canvas class]), NSStringFromClass([canvas.layer class])];
 
-    // Dump all gestures on canvas + ancestors
-    [out appendString:@"--- Gestures on Canvas & Ancestors ---\n"];
-    UIView *v = canvas;
-    while (v) {
+    // Dump all gestures on ALL views in mainWin
+    [out appendString:@"\n--- All Gestures in MainWindow ---\n"];
+    NSMutableArray<UIView *> *allViews = [NSMutableArray array];
+    NSMutableSet<NSString *> *dumpedCls = [NSMutableSet set];
+    NSMutableArray<Class> *gestureTargetClasses = [NSMutableArray array];
+    [self collectViewsIn:mainWin into:allViews];
+    for (UIView *v in allViews) {
         for (UIGestureRecognizer *gr in v.gestureRecognizers) {
             NSArray<NSDictionary *> *targets = [self extractTargetsFromGesture:gr];
             NSMutableArray<NSString *> *tDesc = [NSMutableArray array];
             for (NSDictionary *d in targets) {
-                [tDesc addObject:[NSString stringWithFormat:@"%@.%@", NSStringFromClass([d[@"target"] class]), d[@"action"]]];
+                Class tCls = [d[@"target"] class];
+                if (tCls && ![gestureTargetClasses containsObject:tCls]) [gestureTargetClasses addObject:tCls];
+                [tDesc addObject:[NSString stringWithFormat:@"%@.%@", NSStringFromClass(tCls), d[@"action"]]];
             }
             NSString *extra = @"";
             if ([gr isKindOfClass:[UIPanGestureRecognizer class]]) {
@@ -738,11 +761,10 @@ static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
             [out appendFormat:@"  %@ on %@%@ -> [%@]\n",
              NSStringFromClass([gr class]), NSStringFromClass([v class]), extra, [tDesc componentsJoinedByString:@", "]];
         }
-        v = v.superview;
     }
 
     // Dump UIKeyCommands in responder chain
-    [out appendString:@"--- UIKeyCommands in Responder Chain ---\n"];
+    [out appendString:@"\n--- UIKeyCommands in Responder Chain ---\n"];
     for (UIResponder *r in [self buildResponderChain]) {
         NSArray<UIKeyCommand *> *cmds = r.keyCommands;
         if (cmds.count > 0) {
@@ -754,24 +776,46 @@ static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
         }
     }
 
-    // Scan loaded ObjC classes belonging to AnyDesk image matching input keywords
-    [out appendString:@"--- Candidate AnyDesk ObjC Input Classes ---\n"];
+    // Dump methods of active TopVC, Canvas, FirstResponder, and Gesture Targets
+    [out appendString:@"\n--- Active Object & Gesture Target Methods ---\n"];
+    for (id obj in @[topVC ?: [NSNull null], canvas ?: [NSNull null], fr ?: [NSNull null]]) {
+        if (obj == [NSNull null]) continue;
+        NSString *cn = NSStringFromClass([obj class]);
+        if ([dumpedCls containsObject:cn]) continue;
+        [dumpedCls addObject:cn];
+        [self appendMethodsOfClass:[obj class] into:out limit:80];
+    }
+    for (Class tCls in gestureTargetClasses) {
+        NSString *cn = NSStringFromClass(tCls);
+        if ([dumpedCls containsObject:cn]) continue;
+        if ([cn hasPrefix:@"UI"] || [cn hasPrefix:@"_UI"]) continue;
+        [dumpedCls addObject:cn];
+        [self appendMethodsOfClass:tCls into:out limit:80];
+    }
+
+    // Scan loaded ObjC classes belonging to AnyDesk image matching input/session/scroll/key keywords
+    [out appendString:@"\n--- AnyDesk Binary ObjC Input/Session Classes & Methods ---\n"];
     unsigned int clsCount = 0;
     Class *classes = objc_copyClassList(&clsCount);
     const char *mainExec = NSBundle.mainBundle.executablePath.UTF8String;
     int shown = 0;
     if (classes && mainExec) {
-        for (unsigned int i = 0; i < clsCount && shown < 40; i++) {
+        for (unsigned int i = 0; i < clsCount && shown < 50; i++) {
             const char *img = class_getImageName(classes[i]);
             if (!img || strcmp(img, mainExec) != 0) continue;
             NSString *name = [NSString stringWithUTF8String:class_getName(classes[i])];
             NSString *low = name.lowercaseString;
             if ([low containsString:@"input"] || [low containsString:@"key"] ||
                 [low containsString:@"mouse"] || [low containsString:@"scroll"] ||
-                [low containsString:@"canvas"] || [low containsString:@"session"] ||
-                [low containsString:@"touch"] || [low containsString:@"remote"] ||
-                [low containsString:@"viewcontroller"]) {
-                [out appendFormat:@"  %@\n", name];
+                [low containsString:@"wheel"] || [low containsString:@"canvas"] ||
+                [low containsString:@"session"] || [low containsString:@"touch"] ||
+                [low containsString:@"remote"] || [low containsString:@"gesture"] ||
+                [low containsString:@"desk"]) {
+                [out appendFormat:@"* %@\n", name];
+                if (![dumpedCls containsObject:name] && shown < 18) {
+                    [dumpedCls addObject:name];
+                    [self appendMethodsOfClass:classes[i] into:out limit:35];
+                }
                 shown++;
             }
         }
@@ -1054,8 +1098,23 @@ static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
 
 - (void)tapInspect {
     [self.haptic impactOccurred];
-    [[ADInputBridge shared] dumpRuntimeHierarchy];
-    [self showFeedbackText:@"Dumped os_log"];
+    NSString *report = [[ADInputBridge shared] dumpRuntimeHierarchy];
+    UIPasteboard.generalPasteboard.string = report ?: @"";
+    [self showFeedbackText:@"Copied Log!"];
+
+    UIWindow *win = [[ADInputBridge shared] anyDeskMainWindow];
+    UIViewController *topVC = win.rootViewController;
+    while (topVC.presentedViewController) {
+        topVC = topVC.presentedViewController;
+    }
+    if (topVC) {
+        NSString *preview = report.length > 900 ? [[report substringToIndex:900] stringByAppendingString:@"\n...(đã copy bản đầy đủ)..."] : report;
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"AnyDesk Inspector (Đã copy)"
+                                                                       message:preview
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Đóng" style:UIAlertActionStyleCancel handler:nil]];
+        [topVC presentViewController:alert animated:YES completion:nil];
+    }
 }
 
 #pragma mark - Collapse / Expand & Dragging
