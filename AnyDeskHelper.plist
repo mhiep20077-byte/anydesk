@@ -1,0 +1,12 @@
+{
+    Filter = {
+        Mode = "Any";
+        Bundles = (
+            "com.philandro.anydesk",
+            "com.anydesk.anydesk"
+        );
+        Executables = (
+            "AnyDesk"
+        );
+    };
+}

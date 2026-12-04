@@ -1,0 +1,1303 @@
+#import <UIKit/UIKit.h>
+#import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#import <os/log.h>
+
+// ============================================================================
+// 1. LOGGING & VERSION-SPECIFIC CONFIG
+// ============================================================================
+
+static os_log_t gADHLog = nil;
+
+#define ADHLog(fmt, ...) do { \
+    if (!gADHLog) { gADHLog = os_log_create("com.n3on.anydeskhelper", "tweak"); } \
+    NSString *_adhMsg = [NSString stringWithFormat:fmt, ##__VA_ARGS__]; \
+    os_log(gADHLog, "%{public}@", _adhMsg); \
+} while (0)
+
+// Nếu bạn tìm thấy selector nội bộ cụ thể của phiên bản AnyDesk trên máy
+// (bằng nút 🔍 Inspector trong tweak, hoặc class-dump / Frida / LLDB),
+// điền tên selector vào 2 hằng số dưới đây để gọi trực tiếp ưu tiên số 1:
+//   Ví dụ: @"sendMouseWheel:" nhận (CGFloat delta) hoặc @"handleScrollDelta:"
+static NSString *const kADCustomScrollSelector = nil; // e.g. @"sendMouseWheel:"
+static NSString *const kADCustomKeySelector    = nil; // e.g. @"sendKeyCode:modifiers:pressed:"
+
+// Cấu hình cuộn chuột
+static const CGFloat kADScrollStepPixels     = 42.0;  // Độ lớn mỗi nấc cuộn (px)
+static const NSTimeInterval kADScrollTickSec = 0.085; // Chu kỳ lặp khi nhấn giữ (~12 ticks/s)
+
+// NSUserDefaults keys
+static NSString *const kPrefEdgeRight    = @"ADH_EdgeRight";
+static NSString *const kPrefYRatio       = @"ADH_YRatio";
+static NSString *const kPrefCollapsed    = @"ADH_Collapsed";
+static NSString *const kPrefMacModifier  = @"ADH_MacModifier";
+static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
+
+// ============================================================================
+// 2. SYNTHETIC UIKIT HARDWARE KEYBOARD PROXIES (UIKey / UIPress / UIPressesEvent)
+// ============================================================================
+
+@interface ADHKeyProxy : NSObject
+@property (nonatomic, copy) NSString *characters;
+@property (nonatomic, copy) NSString *charactersIgnoringModifiers;
+@property (nonatomic, assign) UIKeyModifierFlags modifierFlags;
+@property (nonatomic, assign) UIKeyboardHIDUsage keyCode;
+@end
+
+@implementation ADHKeyProxy
+@end
+
+@interface ADHPressProxy : NSObject
+@property (nonatomic, assign) UIPressPhase phase;
+@property (nonatomic, assign) UIPressType type;
+@property (nonatomic, weak) UIWindow *window;
+@property (nonatomic, weak) UIResponder *responder;
+@property (nonatomic, assign) CGFloat force;
+@property (nonatomic, assign) NSTimeInterval timestamp;
+@property (nonatomic, strong) ADHKeyProxy *key;
+@property (nonatomic, copy) NSArray<UIGestureRecognizer *> *gestureRecognizers;
+@end
+
+@implementation ADHPressProxy
+- (BOOL)isKindOfClass:(Class)aClass {
+    if (aClass == [UIPress class]) return YES;
+    return [super isKindOfClass:aClass];
+}
+@end
+
+@interface ADHPressesEventProxy : NSObject
+@property (nonatomic, strong) NSSet<UIPress *> *allPresses;
+@property (nonatomic, assign) NSTimeInterval timestamp;
+@end
+
+@implementation ADHPressesEventProxy
+- (UIEventType)type {
+    return UIEventTypePresses;
+}
+- (UIEventSubtype)subtype {
+    return UIEventSubtypeNone;
+}
+- (NSSet<UIPress *> *)pressesForGestureRecognizer:(UIGestureRecognizer *)gesture {
+    return self.allPresses ?: [NSSet set];
+}
+- (BOOL)isKindOfClass:(Class)aClass {
+    if (aClass == [UIPressesEvent class] || aClass == [UIEvent class]) return YES;
+    return [super isKindOfClass:aClass];
+}
+@end
+
+// ============================================================================
+// 3. SYNTHETIC TWO-FINGER PAN PROXY FOR MOUSE-WHEEL SCROLLING
+// ============================================================================
+
+@interface ADHScrollPanProxy : NSObject
+@property (nonatomic, weak) UIPanGestureRecognizer *realGesture;
+@property (nonatomic, weak) UIView *targetView;
+@property (nonatomic, assign) UIGestureRecognizerState state;
+@property (nonatomic, assign) CGPoint translation;
+@property (nonatomic, assign) CGPoint velocity;
+@property (nonatomic, assign) CGPoint anchorPoint;
+@property (nonatomic, assign) NSUInteger numberOfTouches;
+@end
+
+@implementation ADHScrollPanProxy
+
+- (UIView *)view {
+    return self.targetView ?: self.realGesture.view;
+}
+
+- (CGPoint)translationInView:(UIView *)view {
+    return self.translation;
+}
+
+- (void)setTranslation:(CGPoint)translation inView:(UIView *)view {
+    self.translation = translation;
+}
+
+- (CGPoint)velocityInView:(UIView *)view {
+    return self.velocity;
+}
+
+- (CGPoint)locationInView:(UIView *)view {
+    if (view && self.targetView && view != self.targetView) {
+        return [self.targetView convertPoint:self.anchorPoint toView:view];
+    }
+    return self.anchorPoint;
+}
+
+- (CGPoint)locationOfTouch:(NSUInteger)touchIndex inView:(UIView *)view {
+    CGPoint base = [self locationInView:view];
+    CGFloat offset = (touchIndex == 0) ? -22.0 : 22.0;
+    return CGPointMake(base.x + offset, base.y);
+}
+
+- (BOOL)isKindOfClass:(Class)aClass {
+    if (aClass == [UIPanGestureRecognizer class] || aClass == [UIGestureRecognizer class]) {
+        return YES;
+    }
+    return [super isKindOfClass:aClass];
+}
+
+- (id)forwardingTargetForSelector:(SEL)aSelector {
+    if (self.realGesture && [self.realGesture respondsToSelector:aSelector]) {
+        return self.realGesture;
+    }
+    return [super forwardingTargetForSelector:aSelector];
+}
+
+@end
+
+// ============================================================================
+// 4. ANYDESK RUNTIME BRIDGE (DISCOVERY + KEYBOARD + SCROLL DISPATCH)
+// ============================================================================
+
+@interface ADFloatingWindow : UIWindow
+@end
+
+@interface ADInputBridge : NSObject
+@property (nonatomic, weak) UIResponder *capturedInputResponder;
+@property (nonatomic, weak) UIPanGestureRecognizer *capturedScrollPan;
+@property (nonatomic, strong) ADHScrollPanProxy *activeHoldProxy;
+@property (nonatomic, assign) BOOL invertScroll;
+@property (nonatomic, assign) BOOL useCommandModifier;
+
++ (instancetype)shared;
+- (UIWindow *)anyDeskMainWindow;
+- (UIView *)findRemoteCanvasView;
+- (UIPanGestureRecognizer *)findTwoFingerPanGestureOnCanvas:(UIView * _Nullable * _Nullable)outView;
+
+// Keyboard shortcuts
+- (void)sendShortcutKeyCode:(UIKeyboardHIDUsage)keyCode
+                      input:(NSString *)input
+                  modifiers:(UIKeyModifierFlags)modifiers
+                 completion:(void (^ _Nullable)(BOOL handled, NSString *route))completion;
+
+// Mouse wheel scroll (single tick & continuous hold)
+- (void)sendSingleScrollUp:(BOOL)scrollUp;
+- (void)beginContinuousScrollUp:(BOOL)scrollUp;
+- (void)stepContinuousScrollUp:(BOOL)scrollUp;
+- (void)endContinuousScroll;
+
+// Runtime inspection dump -> os_log
+- (NSString *)dumpRuntimeHierarchy;
+@end
+
+@implementation ADInputBridge
+
++ (instancetype)shared {
+    static ADInputBridge *instance = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[ADInputBridge alloc] init];
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        instance.invertScroll = [ud boolForKey:kPrefInvertScroll];
+        instance.useCommandModifier = [ud boolForKey:kPrefMacModifier];
+    });
+    return instance;
+}
+
+#pragma mark - Window & View Discovery
+
+- (UIWindow *)anyDeskMainWindow {
+    NSMutableArray<UIWindow *> *candidates = [NSMutableArray array];
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        for (UIWindow *win in ws.windows) {
+            if ([win isKindOfClass:[ADFloatingWindow class]]) continue;
+            if (win.hidden || win.alpha <= 0.01) continue;
+            [candidates addObject:win];
+        }
+    }
+    for (UIWindow *win in candidates) {
+        if (win.isKeyWindow) return win;
+    }
+    return candidates.firstObject;
+}
+
+- (UIViewController *)topViewControllerFrom:(UIViewController *)vc {
+    if (!vc) return nil;
+    if (vc.presentedViewController) {
+        return [self topViewControllerFrom:vc.presentedViewController];
+    }
+    if ([vc isKindOfClass:[UINavigationController class]]) {
+        return [self topViewControllerFrom:[(UINavigationController *)vc visibleViewController]];
+    }
+    if ([vc isKindOfClass:[UITabBarController class]]) {
+        return [self topViewControllerFrom:[(UITabBarController *)vc selectedViewController]];
+    }
+    return vc;
+}
+
+- (UIResponder *)findFirstResponderInView:(UIView *)view {
+    if (!view) return nil;
+    if (view.isFirstResponder) return view;
+    for (UIView *sub in view.subviews) {
+        UIResponder *r = [self findFirstResponderInView:sub];
+        if (r) return r;
+    }
+    return nil;
+}
+
+- (void)collectViewsIn:(UIView *)root into:(NSMutableArray<UIView *> *)outViews {
+    if (!root || root.hidden || root.alpha <= 0.01) return;
+    [outViews addObject:root];
+    for (UIView *sub in root.subviews) {
+        [self collectViewsIn:sub into:outViews];
+    }
+}
+
+- (UIView *)findRemoteCanvasView {
+    UIWindow *mainWin = [self anyDeskMainWindow];
+    if (!mainWin) return nil;
+
+    NSMutableArray<UIView *> *allViews = [NSMutableArray array];
+    [self collectViewsIn:mainWin into:allViews];
+
+    UIView *bestCanvas = nil;
+    CGFloat bestScore = -1.0;
+    CGSize winSize = mainWin.bounds.size;
+    CGFloat winArea = MAX(1.0, winSize.width * winSize.height);
+
+    for (UIView *v in allViews) {
+        if (v == mainWin) continue;
+        NSString *clsName = NSStringFromClass([v class]);
+        NSString *layerCls = NSStringFromClass([v.layer class]);
+        CGFloat area = v.bounds.size.width * v.bounds.size.height;
+        if (area < winArea * 0.25) continue;
+
+        CGFloat score = area / winArea;
+
+        // Ưu tiên view render Metal / OpenGL / Canvas / Remote của AnyDesk
+        if ([layerCls containsString:@"Metal"] || [layerCls containsString:@"EAGL"]) {
+            score += 5.0;
+        }
+        NSString *lower = clsName.lowercaseString;
+        if ([lower containsString:@"canvas"] ||
+            [lower containsString:@"remote"] ||
+            [lower containsString:@"session"] ||
+            [lower containsString:@"glk"] ||
+            [lower containsString:@"mtk"] ||
+            [lower containsString:@"render"] ||
+            [lower containsString:@"desktop"] ||
+            [lower containsString:@"screen"]) {
+            score += 4.0;
+        }
+        // Cộng điểm nếu view có gắn UIPanGestureRecognizer (thường dùng xử lý chuột/cuộn)
+        for (UIGestureRecognizer *gr in v.gestureRecognizers) {
+            if ([gr isKindOfClass:[UIPanGestureRecognizer class]]) {
+                UIPanGestureRecognizer *pan = (UIPanGestureRecognizer *)gr;
+                score += (pan.minimumNumberOfTouches >= 2 || pan.maximumNumberOfTouches >= 2) ? 3.5 : 1.5;
+            }
+        }
+
+        if (score > bestScore) {
+            bestScore = score;
+            bestCanvas = v;
+        }
+    }
+    return bestCanvas ?: mainWin.rootViewController.view;
+}
+
+- (UIPanGestureRecognizer *)findTwoFingerPanGestureOnCanvas:(UIView **)outView {
+    if (self.capturedScrollPan && self.capturedScrollPan.view && self.capturedScrollPan.view.window) {
+        if (outView) *outView = self.capturedScrollPan.view;
+        return self.capturedScrollPan;
+    }
+
+    UIWindow *mainWin = [self anyDeskMainWindow];
+    if (!mainWin) return nil;
+
+    NSMutableArray<UIView *> *allViews = [NSMutableArray array];
+    [self collectViewsIn:mainWin into:allViews];
+
+    UIPanGestureRecognizer *exactTwoFinger = nil;
+    UIPanGestureRecognizer *multiTouchPan = nil;
+
+    for (UIView *v in allViews) {
+        for (UIGestureRecognizer *gr in v.gestureRecognizers) {
+            if (!gr.enabled) continue;
+            if (![gr isKindOfClass:[UIPanGestureRecognizer class]]) continue;
+            // Bỏ qua pan gesture nội bộ của UIScrollView
+            if ([v isKindOfClass:[UIScrollView class]] && gr == [(UIScrollView *)v panGestureRecognizer]) {
+                continue;
+            }
+            UIPanGestureRecognizer *pan = (UIPanGestureRecognizer *)gr;
+            if (pan.minimumNumberOfTouches == 2) {
+                exactTwoFinger = pan;
+                break;
+            } else if (pan.maximumNumberOfTouches >= 2 && !multiTouchPan) {
+                multiTouchPan = pan;
+            }
+        }
+        if (exactTwoFinger) break;
+    }
+
+    UIPanGestureRecognizer *picked = exactTwoFinger ?: multiTouchPan;
+    if (picked) {
+        self.capturedScrollPan = picked;
+        if (outView) *outView = picked.view;
+    }
+    return picked;
+}
+
+#pragma mark - Gesture Target-Action Extraction (Safe ObjC Runtime)
+
+- (NSArray<NSDictionary *> *)extractTargetsFromGesture:(UIGestureRecognizer *)gr {
+    if (!gr) return @[];
+    NSMutableArray<NSDictionary *> *results = [NSMutableArray array];
+    @try {
+        Ivar targetsIvar = class_getInstanceVariable([UIGestureRecognizer class], "_targets");
+        if (!targetsIvar) return @[];
+        id targetsObj = object_getIvar(gr, targetsIvar);
+        if (![targetsObj isKindOfClass:[NSArray class]]) return @[];
+
+        for (id targetPair in (NSArray *)targetsObj) {
+            Ivar tIvar = class_getInstanceVariable([targetPair class], "_target");
+            Ivar aIvar = class_getInstanceVariable([targetPair class], "_action");
+            if (!tIvar || !aIvar) continue;
+
+            id target = object_getIvar(targetPair, tIvar);
+            // _action là kiểu SEL (pointer-sized); dùng KVC fallback hoặc con trỏ ivar an toàn
+            ptrdiff_t offset = ivar_getOffset(aIvar);
+            SEL action = *(SEL *)((__bridge const uint8_t *)targetPair + offset);
+
+            if (target && action && [target respondsToSelector:action]) {
+                [results addObject:@{
+                    @"target": target,
+                    @"action": NSStringFromSelector(action)
+                }];
+            }
+        }
+    } @catch (NSException *ex) {
+        ADHLog(@"[WARN] extractTargetsFromGesture exception: %@", ex.reason);
+    }
+    return results;
+}
+
+- (BOOL)invokeGestureTargets:(UIGestureRecognizer *)realGesture withProxy:(ADHScrollPanProxy *)proxy {
+    NSArray<NSDictionary *> *targets = [self extractTargetsFromGesture:realGesture];
+    if (targets.count == 0) return NO;
+
+    BOOL calledAny = NO;
+    for (NSDictionary *entry in targets) {
+        id target = entry[@"target"];
+        SEL sel = NSSelectorFromString(entry[@"action"]);
+        if (!target || !sel || ![target respondsToSelector:sel]) continue;
+        @try {
+            NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+            if (sig.numberOfArguments >= 3) {
+                ((void (*)(id, SEL, id))objc_msgSend)(target, sel, (id)proxy);
+            } else {
+                ((void (*)(id, SEL))objc_msgSend)(target, sel);
+            }
+            calledAny = YES;
+        } @catch (NSException *ex) {
+            ADHLog(@"[WARN] invokeGestureTargets error on %@.%@: %@",
+                   NSStringFromClass([target class]), entry[@"action"], ex.reason);
+        }
+    }
+    return calledAny;
+}
+
+#pragma mark - Mouse Wheel Scroll Dispatch (3-Tier Fallback)
+
+- (BOOL)tryDirectCustomScrollDelta:(CGFloat)deltaY {
+    if (kADCustomScrollSelector.length == 0) return NO;
+    SEL sel = NSSelectorFromString(kADCustomScrollSelector);
+    UIWindow *mainWin = [self anyDeskMainWindow];
+    UIResponder *cursor = self.capturedInputResponder
+        ?: [self findFirstResponderInView:mainWin]
+        ?: [self findRemoteCanvasView];
+
+    while (cursor) {
+        if ([cursor respondsToSelector:sel]) {
+            ((void (*)(id, SEL, CGFloat))objc_msgSend)(cursor, sel, deltaY);
+            return YES;
+        }
+        cursor = cursor.nextResponder;
+    }
+    return NO;
+}
+
+- (UIScrollView *)findActiveScrollView {
+    UIWindow *mainWin = [self anyDeskMainWindow];
+    if (!mainWin) return nil;
+    NSMutableArray<UIView *> *allViews = [NSMutableArray array];
+    [self collectViewsIn:mainWin into:allViews];
+
+    UIScrollView *best = nil;
+    CGFloat bestArea = 0;
+    for (UIView *v in allViews) {
+        if ([v isKindOfClass:[UIScrollView class]]) {
+            UIScrollView *sv = (UIScrollView *)v;
+            CGFloat area = sv.bounds.size.width * sv.bounds.size.height;
+            if (sv.scrollEnabled && area > bestArea) {
+                bestArea = area;
+                best = sv;
+            }
+        }
+    }
+    return best;
+}
+
+- (CGFloat)signedDeltaForScrollUp:(BOOL)scrollUp {
+    // Mặc định kéo 2 ngón xuống (+Y) = cuộn lên (natural scrolling trên iOS).
+    // Có nút đảo chiều ⇅ nếu máy từ xa cần ngược lại.
+    CGFloat dir = scrollUp ? 1.0 : -1.0;
+    if (self.invertScroll) dir = -dir;
+    return dir * kADScrollStepPixels;
+}
+
+- (void)sendSingleScrollUp:(BOOL)scrollUp {
+    CGFloat deltaY = [self signedDeltaForScrollUp:scrollUp];
+
+    // Tier 1: Direct AnyDesk selector nếu đã cấu hình
+    if ([self tryDirectCustomScrollDelta:deltaY]) {
+        ADHLog(@"[SCROLL] Tier1 direct selector delta=%.1f", deltaY);
+        return;
+    }
+
+    // Tier 2: 2-finger UIPanGestureRecognizer proxy trên remote canvas
+    UIView *canvasView = nil;
+    UIPanGestureRecognizer *pan = [self findTwoFingerPanGestureOnCanvas:&canvasView];
+    if (pan && canvasView) {
+        ADHScrollPanProxy *proxy = [[ADHScrollPanProxy alloc] init];
+        proxy.realGesture = pan;
+        proxy.targetView = canvasView;
+        proxy.numberOfTouches = MAX((NSUInteger)2, pan.minimumNumberOfTouches);
+        proxy.anchorPoint = CGPointMake(CGRectGetMidX(canvasView.bounds), CGRectGetMidY(canvasView.bounds));
+
+        proxy.state = UIGestureRecognizerStateBegan;
+        proxy.translation = CGPointZero;
+        proxy.velocity = CGPointZero;
+        BOOL ok = [self invokeGestureTargets:pan withProxy:proxy];
+
+        if (ok) {
+            proxy.state = UIGestureRecognizerStateChanged;
+            proxy.translation = CGPointMake(0, deltaY);
+            proxy.velocity = CGPointMake(0, deltaY * 14.0);
+            [self invokeGestureTargets:pan withProxy:proxy];
+
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.03 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                proxy.state = UIGestureRecognizerStateEnded;
+                proxy.velocity = CGPointZero;
+                [self invokeGestureTargets:pan withProxy:proxy];
+            });
+            ADHLog(@"[SCROLL] Tier2 2-finger pan proxy delta=%.1f on %@", deltaY, NSStringFromClass([canvasView class]));
+            return;
+        }
+    }
+
+    // Tier 3: Fallback cuộn UIScrollView hoặc gửi phím Up/Down Arrow
+    UIScrollView *sv = [self findActiveScrollView];
+    if (sv && sv.contentSize.height > sv.bounds.size.height + 10.0) {
+        CGPoint offset = sv.contentOffset;
+        CGFloat maxY = MAX(0, sv.contentSize.height - sv.bounds.size.height + sv.adjustedContentInset.bottom);
+        offset.y = MAX(-sv.adjustedContentInset.top, MIN(maxY, offset.y - deltaY * 1.5));
+        [sv setContentOffset:offset animated:YES];
+        ADHLog(@"[SCROLL] Tier3 UIScrollView fallback offsetY=%.1f", offset.y);
+        return;
+    }
+
+    // Fallback cuối: gửi phím mũi tên Up / Down
+    UIKeyboardHIDUsage arrow = scrollUp ? UIKeyboardHIDUsageKeyboardUpArrow : UIKeyboardHIDUsageKeyboardDownArrow;
+    [self sendShortcutKeyCode:arrow input:@"" modifiers:0 completion:nil];
+    ADHLog(@"[SCROLL] Tier4 arrow-key fallback (%@)", scrollUp ? @"UP" : @"DOWN");
+}
+
+- (void)beginContinuousScrollUp:(BOOL)scrollUp {
+    [self endContinuousScroll];
+
+    CGFloat deltaY = [self signedDeltaForScrollUp:scrollUp];
+    if ([self tryDirectCustomScrollDelta:deltaY]) return;
+
+    UIView *canvasView = nil;
+    UIPanGestureRecognizer *pan = [self findTwoFingerPanGestureOnCanvas:&canvasView];
+    if (pan && canvasView) {
+        ADHScrollPanProxy *proxy = [[ADHScrollPanProxy alloc] init];
+        proxy.realGesture = pan;
+        proxy.targetView = canvasView;
+        proxy.numberOfTouches = MAX((NSUInteger)2, pan.minimumNumberOfTouches);
+        proxy.anchorPoint = CGPointMake(CGRectGetMidX(canvasView.bounds), CGRectGetMidY(canvasView.bounds));
+        proxy.state = UIGestureRecognizerStateBegan;
+        proxy.translation = CGPointZero;
+        proxy.velocity = CGPointZero;
+
+        if ([self invokeGestureTargets:pan withProxy:proxy]) {
+            self.activeHoldProxy = proxy;
+            [self stepContinuousScrollUp:scrollUp];
+            return;
+        }
+    }
+
+    [self sendSingleScrollUp:scrollUp];
+}
+
+- (void)stepContinuousScrollUp:(BOOL)scrollUp {
+    CGFloat deltaY = [self signedDeltaForScrollUp:scrollUp];
+    if (self.activeHoldProxy && self.activeHoldProxy.realGesture) {
+        ADHScrollPanProxy *proxy = self.activeHoldProxy;
+        proxy.state = UIGestureRecognizerStateChanged;
+        // Cộng dồn translation (nếu handler của AnyDesk gọi setTranslation:CGPointZero, translation sẽ tự reset = 0)
+        proxy.translation = CGPointMake(0, proxy.translation.y + deltaY);
+        proxy.velocity = CGPointMake(0, deltaY * 14.0);
+        [self invokeGestureTargets:proxy.realGesture withProxy:proxy];
+        return;
+    }
+    [self sendSingleScrollUp:scrollUp];
+}
+
+- (void)endContinuousScroll {
+    if (self.activeHoldProxy && self.activeHoldProxy.realGesture) {
+        ADHScrollPanProxy *proxy = self.activeHoldProxy;
+        proxy.state = UIGestureRecognizerStateEnded;
+        proxy.velocity = CGPointZero;
+        [self invokeGestureTargets:proxy.realGesture withProxy:proxy];
+    }
+    self.activeHoldProxy = nil;
+}
+
+#pragma mark - Hardware Keyboard Shortcut Dispatch (Ctrl+C / Ctrl+V / ...)
+
+- (NSArray<UIResponder *> *)buildResponderChain {
+    NSMutableArray<UIResponder *> *chain = [NSMutableArray array];
+    UIWindow *mainWin = [self anyDeskMainWindow];
+    UIResponder *start = self.capturedInputResponder
+        ?: [self findFirstResponderInView:mainWin]
+        ?: [self findRemoteCanvasView]
+        ?: [self topViewControllerFrom:mainWin.rootViewController];
+
+    UIResponder *r = start;
+    while (r) {
+        if (![chain containsObject:r]) [chain addObject:r];
+        r = r.nextResponder;
+    }
+
+    UIViewController *topVC = [self topViewControllerFrom:mainWin.rootViewController];
+    if (topVC && ![chain containsObject:topVC]) [chain addObject:topVC];
+    if (mainWin && ![chain containsObject:mainWin]) [chain addObject:mainWin];
+    return chain;
+}
+
+- (BOOL)tryInvokeMatchingKeyCommand:(NSString *)input modifiers:(UIKeyModifierFlags)modifiers inChain:(NSArray<UIResponder *> *)chain {
+    if (input.length == 0) return NO;
+    NSString *lowerInput = input.lowercaseString;
+
+    for (UIResponder *responder in chain) {
+        NSArray<UIKeyCommand *> *cmds = responder.keyCommands;
+        for (UIKeyCommand *cmd in cmds) {
+            if (cmd.modifierFlags == modifiers && [cmd.input.lowercaseString isEqualToString:lowerInput]) {
+                SEL action = cmd.action;
+                if (action && [responder respondsToSelector:action]) {
+                    @try {
+                        ((void (*)(id, SEL, id))objc_msgSend)(responder, action, cmd);
+                        ADHLog(@"[KEY] Matched UIKeyCommand %@ on %@.%@",
+                               input, NSStringFromClass([responder class]), NSStringFromSelector(action));
+                        return YES;
+                    } @catch (NSException *ex) {
+                        ADHLog(@"[WARN] UIKeyCommand invoke failed: %@", ex.reason);
+                    }
+                }
+            }
+        }
+    }
+    return NO;
+}
+
+- (void)sendShortcutKeyCode:(UIKeyboardHIDUsage)keyCode
+                      input:(NSString *)input
+                  modifiers:(UIKeyModifierFlags)modifiers
+                 completion:(void (^)(BOOL handled, NSString *route))completion {
+    UIWindow *mainWin = [self anyDeskMainWindow];
+    NSArray<UIResponder *> *chain = [self buildResponderChain];
+
+    // Tier 1: Direct AnyDesk selector nếu người dùng cấu hình
+    if (kADCustomKeySelector.length > 0) {
+        SEL sel = NSSelectorFromString(kADCustomKeySelector);
+        for (UIResponder *r in chain) {
+            if ([r respondsToSelector:sel]) {
+                ((void (*)(id, SEL, NSInteger, NSUInteger, BOOL))objc_msgSend)(r, sel, (NSInteger)keyCode, (NSUInteger)modifiers, YES);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.04 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    ((void (*)(id, SEL, NSInteger, NSUInteger, BOOL))objc_msgSend)(r, sel, (NSInteger)keyCode, (NSUInteger)modifiers, NO);
+                });
+                if (completion) completion(YES, @"direct-selector");
+                return;
+            }
+        }
+    }
+
+    // Tier 2: Match UIKeyCommand đã đăng ký trong responder chain của AnyDesk
+    if ([self tryInvokeMatchingKeyCommand:input modifiers:modifiers inChain:chain]) {
+        if (completion) completion(YES, @"UIKeyCommand");
+        return;
+    }
+
+    // Tier 3: Dispatch synthetic UIPress + UIKey vào pressesBegan:/pressesEnded:
+    UIResponder *targetResponder = chain.firstObject;
+    if (!targetResponder) {
+        ADHLog(@"[KEY] Không tìm thấy UIResponder đang hoạt động.");
+        if (completion) completion(NO, @"no-responder");
+        return;
+    }
+
+    ADHKeyProxy *keyObj = [[ADHKeyProxy alloc] init];
+    keyObj.keyCode = keyCode;
+    keyObj.modifierFlags = modifiers;
+    keyObj.charactersIgnoringModifiers = input ?: @"";
+    keyObj.characters = input ?: @"";
+
+    NSTimeInterval now = CACurrentMediaTime();
+
+    ADHPressProxy *downPress = [[ADHPressProxy alloc] init];
+    downPress.phase = UIPressPhaseBegan;
+    downPress.type = (UIPressType)0;
+    downPress.window = mainWin;
+    downPress.responder = targetResponder;
+    downPress.force = 1.0;
+    downPress.timestamp = now;
+    downPress.key = keyObj;
+    downPress.gestureRecognizers = @[];
+
+    NSSet<UIPress *> *downSet = [NSSet setWithObject:(UIPress *)downPress];
+    ADHPressesEventProxy *downEvent = [[ADHPressesEventProxy alloc] init];
+    downEvent.allPresses = downSet;
+    downEvent.timestamp = now;
+
+    @try {
+        [targetResponder pressesBegan:downSet withEvent:(UIPressesEvent *)downEvent];
+    } @catch (NSException *ex) {
+        ADHLog(@"[WARN] pressesBegan exception: %@", ex.reason);
+    }
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.045 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        ADHPressProxy *upPress = [[ADHPressProxy alloc] init];
+        upPress.phase = UIPressPhaseEnded;
+        upPress.type = (UIPressType)0;
+        upPress.window = mainWin;
+        upPress.responder = targetResponder;
+        upPress.force = 0.0;
+        upPress.timestamp = CACurrentMediaTime();
+        upPress.key = keyObj;
+        upPress.gestureRecognizers = @[];
+
+        NSSet<UIPress *> *upSet = [NSSet setWithObject:(UIPress *)upPress];
+        ADHPressesEventProxy *upEvent = [[ADHPressesEventProxy alloc] init];
+        upEvent.allPresses = upSet;
+        upEvent.timestamp = upPress.timestamp;
+
+        @try {
+            [targetResponder pressesEnded:upSet withEvent:(UIPressesEvent *)upEvent];
+        } @catch (NSException *ex) {
+            ADHLog(@"[WARN] pressesEnded exception: %@", ex.reason);
+        }
+
+        ADHLog(@"[KEY] Dispatched UIPress keyCode=0x%lx mods=0x%lx -> %@",
+               (long)keyCode, (unsigned long)modifiers, NSStringFromClass([targetResponder class]));
+        if (completion) completion(YES, NSStringFromClass([targetResponder class]));
+    });
+}
+
+#pragma mark - Built-in Runtime Hierarchy & Gesture Inspector
+
+- (NSString *)dumpRuntimeHierarchy {
+    NSMutableString *out = [NSMutableString stringWithString:@"\n===== [AnyDeskHelper Runtime Inspector] =====\n"];
+    UIWindow *mainWin = [self anyDeskMainWindow];
+    UIViewController *topVC = [self topViewControllerFrom:mainWin.rootViewController];
+    UIView *canvas = [self findRemoteCanvasView];
+    UIResponder *fr = [self findFirstResponderInView:mainWin];
+
+    [out appendFormat:@"BundleID : %@\n", NSBundle.mainBundle.bundleIdentifier];
+    [out appendFormat:@"MainWin  : %@ (%@)\n", NSStringFromClass([mainWin class]), NSStringFromCGRect(mainWin.bounds)];
+    [out appendFormat:@"TopVC    : %@\n", NSStringFromClass([topVC class])];
+    [out appendFormat:@"FirstResp: %@\n", NSStringFromClass([fr class])];
+    [out appendFormat:@"Canvas   : %@ (layer=%@)\n", NSStringFromClass([canvas class]), NSStringFromClass([canvas.layer class])];
+
+    // Dump all gestures on canvas + ancestors
+    [out appendString:@"--- Gestures on Canvas & Ancestors ---\n"];
+    UIView *v = canvas;
+    while (v) {
+        for (UIGestureRecognizer *gr in v.gestureRecognizers) {
+            NSArray<NSDictionary *> *targets = [self extractTargetsFromGesture:gr];
+            NSMutableArray<NSString *> *tDesc = [NSMutableArray array];
+            for (NSDictionary *d in targets) {
+                [tDesc addObject:[NSString stringWithFormat:@"%@.%@", NSStringFromClass([d[@"target"] class]), d[@"action"]]];
+            }
+            NSString *extra = @"";
+            if ([gr isKindOfClass:[UIPanGestureRecognizer class]]) {
+                UIPanGestureRecognizer *p = (UIPanGestureRecognizer *)gr;
+                extra = [NSString stringWithFormat:@" [min=%lu max=%lu]",
+                         (unsigned long)p.minimumNumberOfTouches, (unsigned long)p.maximumNumberOfTouches];
+            }
+            [out appendFormat:@"  %@ on %@%@ -> [%@]\n",
+             NSStringFromClass([gr class]), NSStringFromClass([v class]), extra, [tDesc componentsJoinedByString:@", "]];
+        }
+        v = v.superview;
+    }
+
+    // Dump UIKeyCommands in responder chain
+    [out appendString:@"--- UIKeyCommands in Responder Chain ---\n"];
+    for (UIResponder *r in [self buildResponderChain]) {
+        NSArray<UIKeyCommand *> *cmds = r.keyCommands;
+        if (cmds.count > 0) {
+            [out appendFormat:@"  %@ (%lu cmds):", NSStringFromClass([r class]), (unsigned long)cmds.count];
+            for (UIKeyCommand *c in cmds) {
+                [out appendFormat:@" [in='%@' mod=0x%lx sel=%@]", c.input, (unsigned long)c.modifierFlags, NSStringFromSelector(c.action)];
+            }
+            [out appendString:@"\n"];
+        }
+    }
+
+    // Scan loaded ObjC classes belonging to AnyDesk image matching input keywords
+    [out appendString:@"--- Candidate AnyDesk ObjC Input Classes ---\n"];
+    unsigned int clsCount = 0;
+    Class *classes = objc_copyClassList(&clsCount);
+    const char *mainExec = NSBundle.mainBundle.executablePath.UTF8String;
+    int shown = 0;
+    if (classes && mainExec) {
+        for (unsigned int i = 0; i < clsCount && shown < 40; i++) {
+            const char *img = class_getImageName(classes[i]);
+            if (!img || strcmp(img, mainExec) != 0) continue;
+            NSString *name = [NSString stringWithUTF8String:class_getName(classes[i])];
+            NSString *low = name.lowercaseString;
+            if ([low containsString:@"input"] || [low containsString:@"key"] ||
+                [low containsString:@"mouse"] || [low containsString:@"scroll"] ||
+                [low containsString:@"canvas"] || [low containsString:@"session"] ||
+                [low containsString:@"touch"] || [low containsString:@"remote"] ||
+                [low containsString:@"viewcontroller"]) {
+                [out appendFormat:@"  %@\n", name];
+                shown++;
+            }
+        }
+    }
+    if (classes) free(classes);
+
+    [out appendString:@"=============================================\n"];
+    ADHLog(@"%@", out);
+    return out;
+}
+
+@end
+
+// ============================================================================
+// 5. FLOATING UIWINDOW + DRAGGABLE / COLLAPSIBLE PANEL
+// ============================================================================
+
+@interface ADFloatingPanelView : UIView
+@property (nonatomic, assign) BOOL collapsed;
+@property (nonatomic, copy) void (^onToggleCollapse)(void);
+@property (nonatomic, copy) void (^onSnapNeeded)(void);
+- (void)showFeedbackText:(NSString *)text;
+@end
+
+@interface ADFloatingPanelView ()
+@property (nonatomic, strong) UIVisualEffectView *blurView;
+@property (nonatomic, strong) UIButton *collapsedButton;
+@property (nonatomic, strong) UIStackView *expandedStack;
+@property (nonatomic, strong) UIButton *modToggleBtn;
+@property (nonatomic, strong) UIButton *invertBtn;
+@property (nonatomic, strong) UILabel *toastLabel;
+@property (nonatomic, strong) NSTimer *scrollHoldTimer;
+@property (nonatomic, assign) BOOL holdingScrollUp;
+@property (nonatomic, strong) UIImpactFeedbackGenerator *haptic;
+@end
+
+@implementation ADFloatingPanelView
+
+- (instancetype)init {
+    self = [super initWithFrame:CGRectMake(0, 0, 114, 296)];
+    if (self) {
+        self.clipsToBounds = YES;
+        self.layer.cornerRadius = 16.0;
+        self.layer.borderWidth = 0.8;
+        self.layer.borderColor = [[UIColor colorWithWhite:1.0 alpha:0.22] CGColor];
+        self.haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+
+        UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
+        self.blurView = [[UIVisualEffectView alloc] initWithEffect:blur];
+        self.blurView.frame = self.bounds;
+        self.blurView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [self addSubview:self.blurView];
+
+        [self buildCollapsedUI];
+        [self buildExpandedUI];
+        [self buildToastLabel];
+
+        UIPanGestureRecognizer *drag = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleDrag:)];
+        [self addGestureRecognizer:drag];
+
+        BOOL savedCollapsed = [[NSUserDefaults standardUserDefaults] boolForKey:kPrefCollapsed];
+        [self setCollapsed:savedCollapsed animated:NO];
+    }
+    return self;
+}
+
+- (void)buildCollapsedUI {
+    self.collapsedButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.collapsedButton.frame = CGRectMake(0, 0, 44, 44);
+    self.collapsedButton.tintColor = [UIColor whiteColor];
+    [self.collapsedButton setTitle:@"⌨" forState:UIControlStateNormal];
+    self.collapsedButton.titleLabel.font = [UIFont systemFontOfSize:19 weight:UIFontWeightSemibold];
+    [self.collapsedButton addTarget:self action:@selector(toggleCollapseTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.blurView.contentView addSubview:self.collapsedButton];
+}
+
+- (UIButton *)makeButtonWithTitle:(NSString *)title bgAlpha:(CGFloat)alpha action:(SEL)sel {
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [btn setTitle:title forState:UIControlStateNormal];
+    [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    btn.titleLabel.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightSemibold];
+    btn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:alpha];
+    btn.layer.cornerRadius = 8.0;
+    if (sel) {
+        [btn addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
+    }
+    return btn;
+}
+
+- (UIStackView *)makeRowWithViews:(NSArray<UIView *> *)views height:(CGFloat)height {
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:views];
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.distribution = UIStackViewDistributionFillEqually;
+    row.spacing = 6.0;
+    [row.heightAnchor constraintEqualToConstant:height].active = YES;
+    return row;
+}
+
+- (void)buildExpandedUI {
+    self.expandedStack = [[UIStackView alloc] init];
+    self.expandedStack.axis = UILayoutConstraintAxisVertical;
+    self.expandedStack.spacing = 6.0;
+    self.expandedStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.blurView.contentView addSubview:self.expandedStack];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [self.expandedStack.topAnchor constraintEqualToAnchor:self.blurView.contentView.topAnchor constant:8],
+        [self.expandedStack.leadingAnchor constraintEqualToAnchor:self.blurView.contentView.leadingAnchor constant:7],
+        [self.expandedStack.trailingAnchor constraintEqualToAnchor:self.blurView.contentView.trailingAnchor constant:-7],
+        [self.expandedStack.bottomAnchor constraintEqualToAnchor:self.blurView.contentView.bottomAnchor constant:-8]
+    ]];
+
+    // Header row: Modifier switch (Ctrl / Cmd) + Collapse button
+    self.modToggleBtn = [self makeButtonWithTitle:[ADInputBridge shared].useCommandModifier ? @"⌘ Mac" : @"⌃ Win"
+                                          bgAlpha:0.18
+                                           action:@selector(toggleModifierMode)];
+    self.modToggleBtn.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightBold];
+
+    UIButton *collapseBtn = [self makeButtonWithTitle:@"−" bgAlpha:0.16 action:@selector(toggleCollapseTapped)];
+    collapseBtn.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
+
+    UIStackView *headerRow = [[UIStackView alloc] initWithArrangedSubviews:@[self.modToggleBtn, collapseBtn]];
+    headerRow.axis = UILayoutConstraintAxisHorizontal;
+    headerRow.spacing = 5.0;
+    [collapseBtn.widthAnchor constraintEqualToConstant:28].active = YES;
+    [headerRow.heightAnchor constraintEqualToConstant:24].active = YES;
+    [self.expandedStack addArrangedSubview:headerRow];
+
+    // Scroll Up / Scroll Down (hỗ trợ cả bấm từng nấc lẫn nhấn giữ liên tục)
+    UIButton *scrollUpBtn = [self makeButtonWithTitle:@"▲ Cuộn" bgAlpha:0.22 action:nil];
+    scrollUpBtn.backgroundColor = [UIColor colorWithRed:0.06 green:0.48 blue:0.84 alpha:0.65];
+    [self wireScrollHoldButton:scrollUpBtn isUp:YES];
+
+    UIButton *scrollDownBtn = [self makeButtonWithTitle:@"▼ Cuộn" bgAlpha:0.22 action:nil];
+    scrollDownBtn.backgroundColor = [UIColor colorWithRed:0.06 green:0.48 blue:0.84 alpha:0.65];
+    [self wireScrollHoldButton:scrollDownBtn isUp:NO];
+
+    [scrollUpBtn.heightAnchor constraintEqualToConstant:34].active = YES;
+    [scrollDownBtn.heightAnchor constraintEqualToConstant:34].active = YES;
+    [self.expandedStack addArrangedSubview:scrollUpBtn];
+    [self.expandedStack addArrangedSubview:scrollDownBtn];
+
+    // Shortcut Rows: Ctrl+C / Ctrl+V / Ctrl+X / Ctrl+Z / Ctrl+A / Esc / Tab / Enter
+    UIButton *btnCopy  = [self makeButtonWithTitle:@"^C"  bgAlpha:0.18 action:@selector(tapCopy)];
+    UIButton *btnPaste = [self makeButtonWithTitle:@"^V"  bgAlpha:0.18 action:@selector(tapPaste)];
+    UIButton *btnCut   = [self makeButtonWithTitle:@"^X"  bgAlpha:0.14 action:@selector(tapCut)];
+    UIButton *btnUndo  = [self makeButtonWithTitle:@"^Z"  bgAlpha:0.14 action:@selector(tapUndo)];
+    UIButton *btnAll   = [self makeButtonWithTitle:@"^A"  bgAlpha:0.14 action:@selector(tapSelectAll)];
+    UIButton *btnEsc   = [self makeButtonWithTitle:@"Esc" bgAlpha:0.14 action:@selector(tapEsc)];
+    UIButton *btnTab   = [self makeButtonWithTitle:@"Tab" bgAlpha:0.14 action:@selector(tapTab)];
+    UIButton *btnEnter = [self makeButtonWithTitle:@"↵"   bgAlpha:0.14 action:@selector(tapEnter)];
+
+    btnCopy.backgroundColor  = [UIColor colorWithRed:0.16 green:0.55 blue:0.35 alpha:0.55];
+    btnPaste.backgroundColor = [UIColor colorWithRed:0.16 green:0.55 blue:0.35 alpha:0.55];
+
+    [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[btnCopy, btnPaste] height:32]];
+    [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[btnCut, btnUndo] height:29]];
+    [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[btnAll, btnEsc] height:29]];
+    [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[btnTab, btnEnter] height:29]];
+
+    // Utility row: Invert Scroll + Runtime Inspector dump
+    self.invertBtn = [self makeButtonWithTitle:[ADInputBridge shared].invertScroll ? @"⇅ Đảo" : @"⇅ Chuẩn"
+                                       bgAlpha:0.10
+                                        action:@selector(toggleInvertScroll)];
+    self.invertBtn.titleLabel.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightMedium];
+
+    UIButton *inspectBtn = [self makeButtonWithTitle:@"🔍" bgAlpha:0.10 action:@selector(tapInspect)];
+    UIStackView *utilRow = [[UIStackView alloc] initWithArrangedSubviews:@[self.invertBtn, inspectBtn]];
+    utilRow.axis = UILayoutConstraintAxisHorizontal;
+    utilRow.spacing = 5.0;
+    [inspectBtn.widthAnchor constraintEqualToConstant:30].active = YES;
+    [utilRow.heightAnchor constraintEqualToConstant:24].active = YES;
+    [self.expandedStack addArrangedSubview:utilRow];
+}
+
+- (void)buildToastLabel {
+    self.toastLabel = [[UILabel alloc] init];
+    self.toastLabel.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightBold];
+    self.toastLabel.textColor = [UIColor whiteColor];
+    self.toastLabel.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.82];
+    self.toastLabel.textAlignment = NSTextAlignmentCenter;
+    self.toastLabel.layer.cornerRadius = 6.0;
+    self.toastLabel.clipsToBounds = YES;
+    self.toastLabel.alpha = 0.0;
+    self.toastLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:self.toastLabel];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [self.toastLabel.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
+        [self.toastLabel.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-6],
+        [self.toastLabel.widthAnchor constraintLessThanOrEqualToAnchor:self.widthAnchor constant:-10],
+        [self.toastLabel.heightAnchor constraintEqualToConstant:20]
+    ]];
+}
+
+- (void)showFeedbackText:(NSString *)text {
+    self.toastLabel.text = [NSString stringWithFormat:@" %@ ", text];
+    [UIView animateWithDuration:0.12 animations:^{
+        self.toastLabel.alpha = 1.0;
+    }];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [UIView animateWithDuration:0.2 animations:^{
+            weakSelf.toastLabel.alpha = 0.0;
+        }];
+    });
+}
+
+#pragma mark - Scroll Hold Wiring
+
+- (void)wireScrollHoldButton:(UIButton *)btn isUp:(BOOL)isUp {
+    btn.tag = isUp ? 1 : 2;
+    [btn addTarget:self action:@selector(scrollTouchDown:) forControlEvents:UIControlEventTouchDown];
+    [btn addTarget:self action:@selector(scrollTouchEnd:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+}
+
+- (void)scrollTouchDown:(UIButton *)sender {
+    [self.haptic impactOccurred];
+    BOOL isUp = (sender.tag == 1);
+    self.holdingScrollUp = isUp;
+    [[ADInputBridge shared] beginContinuousScrollUp:isUp];
+
+    [self.scrollHoldTimer invalidate];
+    __weak typeof(self) weakSelf = self;
+    self.scrollHoldTimer = [NSTimer scheduledTimerWithTimeInterval:kADScrollTickSec repeats:YES block:^(NSTimer * _Nonnull timer) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) { [timer invalidate]; return; }
+        [[ADInputBridge shared] stepContinuousScrollUp:strongSelf.holdingScrollUp];
+    }];
+}
+
+- (void)scrollTouchEnd:(UIButton *)sender {
+    [self.scrollHoldTimer invalidate];
+    self.scrollHoldTimer = nil;
+    [[ADInputBridge shared] endContinuousScroll];
+}
+
+#pragma mark - Shortcut Actions
+
+- (UIKeyModifierFlags)activePrimaryModifier {
+    return [ADInputBridge shared].useCommandModifier ? UIKeyModifierCommand : UIKeyModifierControl;
+}
+
+- (void)sendKey:(UIKeyboardHIDUsage)code input:(NSString *)ch mods:(UIKeyModifierFlags)mods label:(NSString *)label {
+    [self.haptic impactOccurred];
+    __weak typeof(self) weakSelf = self;
+    [[ADInputBridge shared] sendShortcutKeyCode:code input:ch modifiers:mods completion:^(BOOL handled, NSString *route) {
+        [weakSelf showFeedbackText:handled ? label : @"No target"];
+    }];
+}
+
+- (void)tapCopy      { [self sendKey:UIKeyboardHIDUsageKeyboardC input:@"c" mods:[self activePrimaryModifier] label:@"Copy"]; }
+- (void)tapPaste     { [self sendKey:UIKeyboardHIDUsageKeyboardV input:@"v" mods:[self activePrimaryModifier] label:@"Paste"]; }
+- (void)tapCut       { [self sendKey:UIKeyboardHIDUsageKeyboardX input:@"x" mods:[self activePrimaryModifier] label:@"Cut"]; }
+- (void)tapUndo      { [self sendKey:UIKeyboardHIDUsageKeyboardZ input:@"z" mods:[self activePrimaryModifier] label:@"Undo"]; }
+- (void)tapSelectAll { [self sendKey:UIKeyboardHIDUsageKeyboardA input:@"a" mods:[self activePrimaryModifier] label:@"Select All"]; }
+- (void)tapEsc       { [self sendKey:UIKeyboardHIDUsageKeyboardEscape input:@"\x1b" mods:0 label:@"Esc"]; }
+- (void)tapTab       { [self sendKey:UIKeyboardHIDUsageKeyboardTab input:@"\t" mods:0 label:@"Tab"]; }
+- (void)tapEnter     { [self sendKey:UIKeyboardHIDUsageKeyboardReturnOrEnter input:@"\r" mods:0 label:@"Enter"]; }
+
+- (void)toggleModifierMode {
+    [self.haptic impactOccurred];
+    ADInputBridge *b = [ADInputBridge shared];
+    b.useCommandModifier = !b.useCommandModifier;
+    [[NSUserDefaults standardUserDefaults] setBool:b.useCommandModifier forKey:kPrefMacModifier];
+    [self.modToggleBtn setTitle:(b.useCommandModifier ? @"⌘ Mac" : @"⌃ Win") forState:UIControlStateNormal];
+    [self showFeedbackText:b.useCommandModifier ? @"Cmd Mode" : @"Ctrl Mode"];
+}
+
+- (void)toggleInvertScroll {
+    [self.haptic impactOccurred];
+    ADInputBridge *b = [ADInputBridge shared];
+    b.invertScroll = !b.invertScroll;
+    [[NSUserDefaults standardUserDefaults] setBool:b.invertScroll forKey:kPrefInvertScroll];
+    [self.invertBtn setTitle:(b.invertScroll ? @"⇅ Đảo" : @"⇅ Chuẩn") forState:UIControlStateNormal];
+    [self showFeedbackText:b.invertScroll ? @"Đảo cuộn" : @"Cuộn chuẩn"];
+}
+
+- (void)tapInspect {
+    [self.haptic impactOccurred];
+    [[ADInputBridge shared] dumpRuntimeHierarchy];
+    [self showFeedbackText:@"Dumped os_log"];
+}
+
+#pragma mark - Collapse / Expand & Dragging
+
+- (void)toggleCollapseTapped {
+    [self.haptic impactOccurred];
+    [self setCollapsed:!self.collapsed animated:YES];
+}
+
+- (void)setCollapsed:(BOOL)collapsed animated:(BOOL)animated {
+    _collapsed = collapsed;
+    [[NSUserDefaults standardUserDefaults] setBool:collapsed forKey:kPrefCollapsed];
+
+    CGSize targetSize = collapsed ? CGSizeMake(44, 44) : CGSizeMake(114, 296);
+    CGFloat targetRadius = collapsed ? 22.0 : 16.0;
+    CGFloat targetAlpha = collapsed ? 0.65 : 0.96;
+
+    self.collapsedButton.hidden = !collapsed;
+    self.expandedStack.hidden = collapsed;
+
+    void (^apply)(void) = ^{
+        CGRect f = self.frame;
+        f.size = targetSize;
+        self.frame = f;
+        self.layer.cornerRadius = targetRadius;
+        self.alpha = targetAlpha;
+        if (self.onSnapNeeded) self.onSnapNeeded();
+    };
+
+    if (animated) {
+        [UIView animateWithDuration:0.22 delay:0 usingSpringWithDamping:0.82 initialSpringVelocity:0.6 options:UIViewAnimationOptionCurveEaseInOut animations:apply completion:nil];
+    } else {
+        apply();
+    }
+}
+
+- (void)handleDrag:(UIPanGestureRecognizer *)gr {
+    UIView *container = self.superview;
+    if (!container) return;
+
+    if (gr.state == UIGestureRecognizerStateBegan) {
+        self.alpha = 1.0;
+    } else if (gr.state == UIGestureRecognizerStateChanged) {
+        CGPoint delta = [gr translationInView:container];
+        CGPoint c = self.center;
+        c.x += delta.x;
+        c.y += delta.y;
+        self.center = c;
+        [gr setTranslation:CGPointZero inView:container];
+    } else if (gr.state == UIGestureRecognizerStateEnded || gr.state == UIGestureRecognizerStateCancelled) {
+        if (self.onSnapNeeded) {
+            [UIView animateWithDuration:0.25 delay:0 usingSpringWithDamping:0.78 initialSpringVelocity:0.5 options:UIViewAnimationOptionCurveEaseOut animations:^{
+                self.onSnapNeeded();
+                self.alpha = self.collapsed ? 0.65 : 0.96;
+            } completion:nil];
+        }
+    }
+}
+
+@end
+
+// ============================================================================
+// 6. PASS-THROUGH WINDOW & ROTATION-AWARE ROOT VIEW CONTROLLER
+// ============================================================================
+
+@interface ADFloatingRootVC : UIViewController
+@property (nonatomic, strong) ADFloatingPanelView *panelView;
+- (void)snapPanelToNearestEdge;
+@end
+
+@implementation ADFloatingRootVC
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor clearColor];
+
+    self.panelView = [[ADFloatingPanelView alloc] init];
+    __weak typeof(self) weakSelf = self;
+    self.panelView.onSnapNeeded = ^{
+        [weakSelf snapPanelToNearestEdge];
+    };
+    [self.view addSubview:self.panelView];
+    [self restorePanelPosition];
+}
+
+- (void)viewSafeAreaInsetsDidChange {
+    [super viewSafeAreaInsetsDidChange];
+    [self snapPanelToNearestEdge];
+}
+
+- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+        [self snapPanelToNearestEdge];
+    } completion:nil];
+}
+
+- (void)restorePanelPosition {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    BOOL rightEdge = ([ud objectForKey:kPrefEdgeRight] != nil) ? [ud boolForKey:kPrefEdgeRight] : YES;
+    CGFloat yRatio = ([ud objectForKey:kPrefYRatio] != nil) ? [ud doubleForKey:kPrefYRatio] : 0.35;
+
+    CGRect bounds = self.view.bounds;
+    UIEdgeInsets safe = self.view.safeAreaInsets;
+    CGFloat margin = 8.0;
+    CGFloat w = self.panelView.bounds.size.width;
+    CGFloat h = self.panelView.bounds.size.height;
+
+    CGFloat x = rightEdge ? (bounds.size.width - safe.right - w - margin) : (safe.left + margin);
+    CGFloat minY = safe.top + margin;
+    CGFloat maxY = MAX(minY, bounds.size.height - safe.bottom - h - margin);
+    CGFloat y = minY + (maxY - minY) * MAX(0.0, MIN(1.0, yRatio));
+
+    self.panelView.frame = CGRectMake(x, y, w, h);
+}
+
+- (void)snapPanelToNearestEdge {
+    CGRect bounds = self.view.bounds;
+    if (bounds.size.width <= 0 || bounds.size.height <= 0) return;
+
+    UIEdgeInsets safe = self.view.safeAreaInsets;
+    CGFloat margin = 8.0;
+    CGRect f = self.panelView.frame;
+
+    BOOL snapRight = CGRectGetMidX(f) >= (bounds.size.width * 0.5);
+    CGFloat x = snapRight ? (bounds.size.width - safe.right - f.size.width - margin) : (safe.left + margin);
+    CGFloat minY = safe.top + margin;
+    CGFloat maxY = MAX(minY, bounds.size.height - safe.bottom - f.size.height - margin);
+    CGFloat y = MAX(minY, MIN(maxY, f.origin.y));
+
+    self.panelView.frame = CGRectMake(x, y, f.size.width, f.size.height);
+
+    CGFloat ratio = (maxY > minY) ? ((y - minY) / (maxY - minY)) : 0.35;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setBool:snapRight forKey:kPrefEdgeRight];
+    [ud setDouble:ratio forKey:kPrefYRatio];
+}
+
+@end
+
+@implementation ADFloatingWindow
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    // Chỉ chặn chạm bên trong ADFloatingPanelView; mọi vùng khác đi xuyên xuống AnyDesk!
+    if (hit == self || hit == self.rootViewController.view) {
+        return nil;
+    }
+    return hit;
+}
+
+@end
+
+// ============================================================================
+// 7. OVERLAY LIFECYCLE MANAGER & LOGOS HOOKS
+// ============================================================================
+
+static ADFloatingWindow *gFloatingWindow = nil;
+
+static void ADHSetupFloatingWindowIfNeeded(void) {
+    if (gFloatingWindow) {
+        gFloatingWindow.hidden = NO;
+        return;
+    }
+
+    UIWindowScene *activeScene = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]] &&
+            scene.activationState == UISceneActivationStateForegroundActive) {
+            activeScene = (UIWindowScene *)scene;
+            break;
+        }
+    }
+    if (!activeScene) {
+        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if ([scene isKindOfClass:[UIWindowScene class]]) {
+                activeScene = (UIWindowScene *)scene;
+                break;
+            }
+        }
+    }
+
+    if (activeScene) {
+        gFloatingWindow = [[ADFloatingWindow alloc] initWithWindowScene:activeScene];
+    } else {
+        gFloatingWindow = [[ADFloatingWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    }
+
+    gFloatingWindow.windowLevel = UIWindowLevelAlert + 50.0;
+    gFloatingWindow.backgroundColor = [UIColor clearColor];
+    gFloatingWindow.rootViewController = [[ADFloatingRootVC alloc] init];
+    gFloatingWindow.hidden = NO;
+
+    ADHLog(@"[INIT] ADFloatingWindow attached on scene=%@", activeScene ? @"UIWindowScene" : @"UIScreen");
+}
+
+// Hook nhẹ UIResponder để tự động ghi nhận responder thực sự nhận bàn phím cứng của AnyDesk
+%hook UIResponder
+
+- (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    if (![event isKindOfClass:[ADHPressesEventProxy class]]) {
+        [ADInputBridge shared].capturedInputResponder = self;
+    }
+    %orig;
+}
+
+%end
+
+// Hook nhẹ UIPanGestureRecognizer để ghi nhận ngay 2-finger scroll gesture khi AnyDesk đăng ký
+%hook UIPanGestureRecognizer
+
+- (void)setMinimumNumberOfTouches:(NSUInteger)minTouches {
+    %orig;
+    if (minTouches == 2 && ![self.view isKindOfClass:[UIScrollView class]]) {
+        [ADInputBridge shared].capturedScrollPan = self;
+        ADHLog(@"[HOOK] Captured 2-finger UIPanGestureRecognizer on %@", NSStringFromClass([self.view class]));
+    }
+}
+
+%end
+
+// ============================================================================
+// 8. CONSTRUCTOR (PROCESS GUARD + AUTO ATTACH)
+// ============================================================================
+
+%ctor {
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    NSString *procName = NSProcessInfo.processInfo.processName ?: @"";
+
+    BOOL isAnyDesk =
+        [bundleID.lowercaseString containsString:@"anydesk"] ||
+        [procName.lowercaseString containsString:@"anydesk"];
+
+    if (!isAnyDesk) {
+        return;
+    }
+
+    ADHLog(@"[CTOR] AnyDeskHelper loaded in bundle=%@ process=%@ pid=%d",
+           bundleID, procName, NSProcessInfo.processInfo.processIdentifier);
+
+    %init;
+
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification * _Nonnull note) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            ADHSetupFloatingWindowIfNeeded();
+        });
+    }];
+}
