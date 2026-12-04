@@ -13,13 +13,14 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Install Theos dependencies (ldid, dpkg)
+      - name: Install Theos dependencies (ldid, dpkg, xz, zstd)
         run: |
-          brew install ldid dpkg
+          brew install ldid dpkg xz zstd
 
       - name: Setup RootHide Theos & iOS SDKs
         run: |
           git clone --recursive --depth 1 https://github.com/roothide/theos.git "$HOME/theos"
+          rm -rf "$HOME/theos/sdks"
           git clone --depth 1 https://github.com/theos/sdks.git "$HOME/theos/sdks"
           echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
 
@@ -28,7 +29,8 @@ jobs:
           make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide
           mkdir -p dist
           cp packages/*.deb dist/
-          cp .theos/obj/AnyDeskHelper.dylib dist/AnyDeskHelper-roothide.dylib
+          DYLIB_PATH=$(find .theos/obj -name "AnyDeskHelper.dylib" | head -n 1)
+          if [ -n "$DYLIB_PATH" ]; then cp "$DYLIB_PATH" dist/AnyDeskHelper-roothide.dylib; fi
           ls -lh dist/
 
       - name: Upload .deb and .dylib artifacts

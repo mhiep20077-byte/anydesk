@@ -362,7 +362,7 @@ static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
             id target = object_getIvar(targetPair, tIvar);
             // _action là kiểu SEL (pointer-sized); dùng KVC fallback hoặc con trỏ ivar an toàn
             ptrdiff_t offset = ivar_getOffset(aIvar);
-            SEL action = *(SEL *)((__bridge const uint8_t *)targetPair + offset);
+            SEL action = *(SEL *)((const uint8_t *)(__bridge const void *)targetPair + offset);
 
             if (target && action && [target respondsToSelector:action]) {
                 [results addObject:@{
