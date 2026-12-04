@@ -1,6 +1,6 @@
 Package: com.n3on.anydeskhelper
 Name: AnyDeskHelper
-Version: 1.0.7
+Version: 1.0.8
 Architecture: iphoneos-arm
 Description: Floating control bar for AnyDesk iOS with mouse-wheel scroll (tap & hold) and Ctrl+C/V/X/Z/A/Esc/Tab/Enter shortcuts.
 Maintainer: Operator

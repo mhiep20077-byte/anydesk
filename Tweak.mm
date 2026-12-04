@@ -29,11 +29,13 @@ static const CGFloat kADScrollStepPixels     = 90.0;  // Độ lớn mỗi nấc
 static const NSTimeInterval kADScrollTickSec = 0.085; // Chu kỳ lặp khi nhấn giữ (~12 ticks/s)
 
 // NSUserDefaults keys
-static NSString *const kPrefEdgeRight    = @"ADH_EdgeRight";
-static NSString *const kPrefYRatio       = @"ADH_YRatio";
-static NSString *const kPrefCollapsed    = @"ADH_Collapsed";
-static NSString *const kPrefMacModifier  = @"ADH_MacModifier";
-static NSString *const kPrefInvertScroll = @"ADH_InvertScroll";
+static NSString *const kPrefPosXRatio      = @"ADH_PosXRatio";
+static NSString *const kPrefPosYRatio      = @"ADH_PosYRatio";
+static NSString *const kPrefCollapsed      = @"ADH_Collapsed";
+static NSString *const kPrefMacModifier    = @"ADH_MacModifier";
+static NSString *const kPrefInvertScroll   = @"ADH_InvertScroll";
+static NSString *const kPrefVerticalLayout = @"ADH_VerticalLayout";
+static NSString *const kPrefKeyMode        = @"ADH_KeyMode";
 
 // ============================================================================
 // 2. SYNTHETIC UIKIT HARDWARE KEYBOARD PROXIES (UIKey / UIPress / UIPressesEvent)
@@ -227,6 +229,7 @@ static int gADLastInjectedKeyCode = 0;
         NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
         instance.invertScroll = [ud boolForKey:kPrefInvertScroll];
         instance.useCommandModifier = [ud boolForKey:kPrefMacModifier];
+        instance.keyDispatchMode = ([ud objectForKey:kPrefKeyMode] != nil) ? ([ud integerForKey:kPrefKeyMode] % 3) : 0;
     });
     return instance;
 }
@@ -1042,7 +1045,7 @@ static int gADLastInjectedKeyCode = 0;
 }
 
 - (NSString *)dumpRuntimeHierarchy {
-    NSMutableString *out = [NSMutableString stringWithString:@"===== [AnyDeskHelper v1.0.7 Inspector] =====\n"];
+    NSMutableString *out = [NSMutableString stringWithString:@"===== [AnyDeskHelper v1.0.8 Inspector] =====\n"];
     UIWindow *mainWin = [self anyDeskMainWindow];
     UIViewController *topVC = [self topViewControllerFrom:mainWin.rootViewController];
     UIViewController *remoteVC = [self findRemoteDeskRenderVC];
@@ -1170,39 +1173,50 @@ static int gADLastInjectedKeyCode = 0;
 @end
 
 // ============================================================================
-// 5. FLOATING UIWINDOW + DRAGGABLE / COLLAPSIBLE PANEL
+// 5. FLOATING COMPACT DOCK + FREE-DRAG 360° + COLLAPSIBLE PILL (v1.0.8)
 // ============================================================================
 
 @interface ADFloatingPanelView : UIView
 @property (nonatomic, assign) BOOL collapsed;
-@property (nonatomic, copy) void (^onToggleCollapse)(void);
-@property (nonatomic, copy) void (^onSnapNeeded)(void);
+@property (nonatomic, assign) BOOL verticalLayout;
+@property (nonatomic, assign) BOOL settingsExpanded;
+@property (nonatomic, copy) void (^onPositionChanged)(BOOL saveNow);
 - (void)showFeedbackText:(NSString *)text;
+- (CGSize)preferredPanelSize;
 @end
 
 @interface ADFloatingPanelView ()
 @property (nonatomic, strong) UIVisualEffectView *blurView;
 @property (nonatomic, strong) UIButton *collapsedButton;
 @property (nonatomic, strong) UIStackView *expandedStack;
+@property (nonatomic, strong) UIView *settingsContainer;
+@property (nonatomic, strong) UILabel *statusLabel;
+@property (nonatomic, strong) UIButton *layoutBtn;
+@property (nonatomic, strong) UIButton *settingsBtn;
 @property (nonatomic, strong) UIButton *modToggleBtn;
 @property (nonatomic, strong) UIButton *invertBtn;
 @property (nonatomic, strong) UIButton *keyModeBtn;
-@property (nonatomic, strong) UILabel *toastLabel;
+@property (nonatomic, strong) UIButton *btnCopy;
+@property (nonatomic, strong) UIButton *btnPaste;
+@property (nonatomic, strong) UIButton *btnCut;
+@property (nonatomic, strong) UIButton *btnUndo;
+@property (nonatomic, strong) UIButton *btnAll;
 @property (nonatomic, strong) NSTimer *scrollHoldTimer;
 @property (nonatomic, assign) BOOL holdingScrollUp;
+@property (nonatomic, assign) NSUInteger feedbackToken;
 @property (nonatomic, strong) UIImpactFeedbackGenerator *haptic;
 @end
 
 @implementation ADFloatingPanelView
 
 - (instancetype)init {
-    self = [super initWithFrame:CGRectMake(0, 0, 114, 296)];
+    self = [super initWithFrame:CGRectMake(0, 0, 326, 106)];
     if (self) {
         self.clipsToBounds = YES;
-        self.layer.cornerRadius = 16.0;
-        self.layer.borderWidth = 1.2;
-        self.layer.borderColor = [[UIColor colorWithRed:0.15 green:0.60 blue:1.0 alpha:0.65] CGColor];
-        self.backgroundColor = [UIColor colorWithRed:0.09 green:0.10 blue:0.13 alpha:0.86];
+        self.layer.cornerRadius = 15.0;
+        self.layer.borderWidth = 0.8;
+        self.layer.borderColor = [[UIColor colorWithWhite:1.0 alpha:0.20] CGColor];
+        self.backgroundColor = [UIColor colorWithRed:0.07 green:0.08 blue:0.11 alpha:0.86];
         self.layer.zPosition = 99999.0;
         self.haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
 
@@ -1212,22 +1226,52 @@ static int gADLastInjectedKeyCode = 0;
         self.blurView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         [self addSubview:self.blurView];
 
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        _verticalLayout = [ud boolForKey:kPrefVerticalLayout];
+        _settingsExpanded = NO;
+
         [self buildCollapsedUI];
-        [self buildExpandedUI];
-        [self buildToastLabel];
+
+        self.expandedStack = [[UIStackView alloc] init];
+        self.expandedStack.axis = UILayoutConstraintAxisVertical;
+        self.expandedStack.spacing = 5.0;
+        self.expandedStack.translatesAutoresizingMaskIntoConstraints = NO;
+        [self.blurView.contentView addSubview:self.expandedStack];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [self.expandedStack.topAnchor constraintEqualToAnchor:self.blurView.contentView.topAnchor constant:6],
+            [self.expandedStack.leadingAnchor constraintEqualToAnchor:self.blurView.contentView.leadingAnchor constant:7],
+            [self.expandedStack.trailingAnchor constraintEqualToAnchor:self.blurView.contentView.trailingAnchor constant:-7],
+            [self.expandedStack.bottomAnchor constraintEqualToAnchor:self.blurView.contentView.bottomAnchor constant:-6]
+        ]];
+
+        [self rebuildExpandedUI];
 
         UIPanGestureRecognizer *drag = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleDrag:)];
+        drag.delaysTouchesBegan = NO;
+        drag.cancelsTouchesInView = YES;
         [self addGestureRecognizer:drag];
 
-        BOOL savedCollapsed = [[NSUserDefaults standardUserDefaults] boolForKey:kPrefCollapsed];
+        BOOL savedCollapsed = [ud boolForKey:kPrefCollapsed];
         [self setCollapsed:savedCollapsed animated:NO];
     }
     return self;
 }
 
+- (CGSize)preferredPanelSize {
+    if (self.collapsed) {
+        return CGSizeMake(42, 42);
+    }
+    if (self.verticalLayout) {
+        return CGSizeMake(108, self.settingsExpanded ? 268 : 206);
+    }
+    return CGSizeMake(326, self.settingsExpanded ? 137 : 106);
+}
+
 - (void)buildCollapsedUI {
     self.collapsedButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.collapsedButton.frame = CGRectMake(0, 0, 44, 44);
+    self.collapsedButton.frame = CGRectMake(0, 0, 42, 42);
+    self.collapsedButton.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.collapsedButton.tintColor = [UIColor whiteColor];
     [self.collapsedButton setTitle:@"⌨" forState:UIControlStateNormal];
     self.collapsedButton.titleLabel.font = [UIFont systemFontOfSize:19 weight:UIFontWeightSemibold];
@@ -1235,142 +1279,221 @@ static int gADLastInjectedKeyCode = 0;
     [self.blurView.contentView addSubview:self.collapsedButton];
 }
 
-- (UIButton *)makeButtonWithTitle:(NSString *)title bgAlpha:(CGFloat)alpha action:(SEL)sel {
+- (UIButton *)makeKeyButton:(NSString *)title color:(UIColor *)bgColor font:(UIFont *)font action:(SEL)sel {
     UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
     [btn setTitle:title forState:UIControlStateNormal];
     [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    btn.titleLabel.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightSemibold];
-    btn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:alpha];
+    btn.titleLabel.font = font ?: [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightSemibold];
+    btn.titleLabel.adjustsFontSizeToFitWidth = YES;
+    btn.titleLabel.minimumScaleFactor = 0.72;
+    btn.backgroundColor = bgColor ?: [UIColor colorWithWhite:1.0 alpha:0.14];
     btn.layer.cornerRadius = 8.0;
+    [btn addTarget:self action:@selector(btnTouchDownVisual:) forControlEvents:UIControlEventTouchDown];
+    [btn addTarget:self action:@selector(btnTouchUpVisual:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
     if (sel) {
         [btn addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
     }
     return btn;
 }
 
-- (UIStackView *)makeRowWithViews:(NSArray<UIView *> *)views height:(CGFloat)height {
+- (void)btnTouchDownVisual:(UIButton *)btn {
+    btn.alpha = 0.65;
+}
+
+- (void)btnTouchUpVisual:(UIButton *)btn {
+    btn.alpha = 1.0;
+}
+
+- (UIButton *)makeMiniHeaderBtn:(NSString *)title action:(SEL)sel {
+    UIButton *btn = [self makeKeyButton:title
+                                  color:[UIColor colorWithWhite:1.0 alpha:0.12]
+                                   font:[UIFont systemFontOfSize:12 weight:UIFontWeightBold]
+                                 action:sel];
+    btn.layer.cornerRadius = 6.0;
+    [btn.widthAnchor constraintEqualToConstant:24].active = YES;
+    return btn;
+}
+
+- (UIStackView *)makeRowWithViews:(NSArray<UIView *> *)views height:(CGFloat)height spacing:(CGFloat)spacing {
     UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:views];
     row.axis = UILayoutConstraintAxisHorizontal;
     row.distribution = UIStackViewDistributionFillEqually;
-    row.spacing = 6.0;
+    row.spacing = spacing;
     [row.heightAnchor constraintEqualToConstant:height].active = YES;
     return row;
 }
 
-- (void)buildExpandedUI {
-    self.expandedStack = [[UIStackView alloc] init];
-    self.expandedStack.axis = UILayoutConstraintAxisVertical;
-    self.expandedStack.spacing = 6.0;
-    self.expandedStack.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.blurView.contentView addSubview:self.expandedStack];
-
-    [NSLayoutConstraint activateConstraints:@[
-        [self.expandedStack.topAnchor constraintEqualToAnchor:self.blurView.contentView.topAnchor constant:8],
-        [self.expandedStack.leadingAnchor constraintEqualToAnchor:self.blurView.contentView.leadingAnchor constant:7],
-        [self.expandedStack.trailingAnchor constraintEqualToAnchor:self.blurView.contentView.trailingAnchor constant:-7],
-        [self.expandedStack.bottomAnchor constraintEqualToAnchor:self.blurView.contentView.bottomAnchor constant:-8]
-    ]];
-
-    // Header row: Modifier switch (Ctrl / Cmd) + Collapse button
-    self.modToggleBtn = [self makeButtonWithTitle:[ADInputBridge shared].useCommandModifier ? @"⌘ Mac" : @"⌃ Win"
-                                          bgAlpha:0.18
-                                           action:@selector(toggleModifierMode)];
-    self.modToggleBtn.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightBold];
-
-    UIButton *collapseBtn = [self makeButtonWithTitle:@"−" bgAlpha:0.16 action:@selector(toggleCollapseTapped)];
-    collapseBtn.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
-
-    UIStackView *headerRow = [[UIStackView alloc] initWithArrangedSubviews:@[self.modToggleBtn, collapseBtn]];
-    headerRow.axis = UILayoutConstraintAxisHorizontal;
-    headerRow.spacing = 5.0;
-    [collapseBtn.widthAnchor constraintEqualToConstant:28].active = YES;
-    [headerRow.heightAnchor constraintEqualToConstant:24].active = YES;
-    [self.expandedStack addArrangedSubview:headerRow];
-
-    // Scroll Up / Scroll Down (hỗ trợ cả bấm từng nấc lẫn nhấn giữ liên tục)
-    UIButton *scrollUpBtn = [self makeButtonWithTitle:@"▲ Cuộn" bgAlpha:0.22 action:nil];
-    scrollUpBtn.backgroundColor = [UIColor colorWithRed:0.06 green:0.48 blue:0.84 alpha:0.65];
-    [self wireScrollHoldButton:scrollUpBtn isUp:YES];
-
-    UIButton *scrollDownBtn = [self makeButtonWithTitle:@"▼ Cuộn" bgAlpha:0.22 action:nil];
-    scrollDownBtn.backgroundColor = [UIColor colorWithRed:0.06 green:0.48 blue:0.84 alpha:0.65];
-    [self wireScrollHoldButton:scrollDownBtn isUp:NO];
-
-    [scrollUpBtn.heightAnchor constraintEqualToConstant:34].active = YES;
-    [scrollDownBtn.heightAnchor constraintEqualToConstant:34].active = YES;
-    [self.expandedStack addArrangedSubview:scrollUpBtn];
-    [self.expandedStack addArrangedSubview:scrollDownBtn];
-
-    // Shortcut Rows: Ctrl+C / Ctrl+V / Ctrl+X / Ctrl+Z / Ctrl+A / Esc / Tab / Enter
-    UIButton *btnCopy  = [self makeButtonWithTitle:@"^C"  bgAlpha:0.18 action:@selector(tapCopy)];
-    UIButton *btnPaste = [self makeButtonWithTitle:@"^V"  bgAlpha:0.18 action:@selector(tapPaste)];
-    UIButton *btnCut   = [self makeButtonWithTitle:@"^X"  bgAlpha:0.14 action:@selector(tapCut)];
-    UIButton *btnUndo  = [self makeButtonWithTitle:@"^Z"  bgAlpha:0.14 action:@selector(tapUndo)];
-    UIButton *btnAll   = [self makeButtonWithTitle:@"^A"  bgAlpha:0.14 action:@selector(tapSelectAll)];
-    UIButton *btnEsc   = [self makeButtonWithTitle:@"Esc" bgAlpha:0.14 action:@selector(tapEsc)];
-    UIButton *btnTab   = [self makeButtonWithTitle:@"Tab" bgAlpha:0.14 action:@selector(tapTab)];
-    UIButton *btnEnter = [self makeButtonWithTitle:@"↵"   bgAlpha:0.14 action:@selector(tapEnter)];
-
-    btnCopy.backgroundColor  = [UIColor colorWithRed:0.16 green:0.55 blue:0.35 alpha:0.55];
-    btnPaste.backgroundColor = [UIColor colorWithRed:0.16 green:0.55 blue:0.35 alpha:0.55];
-
-    [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[btnCopy, btnPaste] height:32]];
-    [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[btnCut, btnUndo] height:29]];
-    [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[btnAll, btnEsc] height:29]];
-    [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[btnTab, btnEnter] height:29]];
-
-    // Utility row: Invert Scroll + Key Dispatch Mode (K:Cmd / K:Prs) + Inspector
-    self.invertBtn = [self makeButtonWithTitle:[ADInputBridge shared].invertScroll ? @"⇅Đảo" : @"⇅"
-                                       bgAlpha:0.12
-                                        action:@selector(toggleInvertScroll)];
-    self.invertBtn.titleLabel.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightMedium];
-
-    self.keyModeBtn = [self makeButtonWithTitle:@"K:Core"
-                                        bgAlpha:0.12
-                                         action:@selector(toggleKeyMode)];
-    self.keyModeBtn.titleLabel.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightSemibold];
-
-    UIButton *inspectBtn = [self makeButtonWithTitle:@"🔍" bgAlpha:0.10 action:@selector(tapInspect)];
-    UIStackView *utilRow = [[UIStackView alloc] initWithArrangedSubviews:@[self.invertBtn, self.keyModeBtn, inspectBtn]];
-    utilRow.axis = UILayoutConstraintAxisHorizontal;
-    utilRow.spacing = 4.0;
-    [self.invertBtn.widthAnchor constraintEqualToConstant:28].active = YES;
-    [inspectBtn.widthAnchor constraintEqualToConstant:24].active = YES;
-    [utilRow.heightAnchor constraintEqualToConstant:24].active = YES;
-    [self.expandedStack addArrangedSubview:utilRow];
+- (NSString *)modPrefix {
+    return [ADInputBridge shared].useCommandModifier ? @"⌘" : @"^";
 }
 
-- (void)buildToastLabel {
-    self.toastLabel = [[UILabel alloc] init];
-    self.toastLabel.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightBold];
-    self.toastLabel.textColor = [UIColor whiteColor];
-    self.toastLabel.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.82];
-    self.toastLabel.textAlignment = NSTextAlignmentCenter;
-    self.toastLabel.layer.cornerRadius = 6.0;
-    self.toastLabel.clipsToBounds = YES;
-    self.toastLabel.alpha = 0.0;
-    self.toastLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    [self addSubview:self.toastLabel];
+- (NSString *)currentKeyModeTitle {
+    NSArray<NSString *> *titles = @[@"K:Core", @"K:Proc", @"K:Cmd"];
+    NSInteger m = [ADInputBridge shared].keyDispatchMode;
+    return titles[(m >= 0 && m < 3) ? m : 0];
+}
 
-    [NSLayoutConstraint activateConstraints:@[
-        [self.toastLabel.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
-        [self.toastLabel.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-6],
-        [self.toastLabel.widthAnchor constraintLessThanOrEqualToAnchor:self.widthAnchor constant:-10],
-        [self.toastLabel.heightAnchor constraintEqualToConstant:20]
-    ]];
+- (void)refreshShortcutLabels {
+    NSString *p = [self modPrefix];
+    if (self.verticalLayout) {
+        [self.btnCopy setTitle:[NSString stringWithFormat:@"%@C", p] forState:UIControlStateNormal];
+        [self.btnPaste setTitle:[NSString stringWithFormat:@"%@V", p] forState:UIControlStateNormal];
+    } else {
+        [self.btnCopy setTitle:@"Copy" forState:UIControlStateNormal];
+        [self.btnPaste setTitle:@"Paste" forState:UIControlStateNormal];
+    }
+    [self.btnCut setTitle:[NSString stringWithFormat:@"%@X", p] forState:UIControlStateNormal];
+    [self.btnUndo setTitle:[NSString stringWithFormat:@"%@Z", p] forState:UIControlStateNormal];
+    [self.btnAll setTitle:[NSString stringWithFormat:@"%@A", p] forState:UIControlStateNormal];
+    [self.modToggleBtn setTitle:([ADInputBridge shared].useCommandModifier ? @"⌘ Mac" : @"⌃ Win") forState:UIControlStateNormal];
+    [self.invertBtn setTitle:([ADInputBridge shared].invertScroll ? @"⇅ Đảo" : @"⇅ Cuộn") forState:UIControlStateNormal];
+    [self.keyModeBtn setTitle:[self currentKeyModeTitle] forState:UIControlStateNormal];
+}
+
+- (void)rebuildExpandedUI {
+    for (UIView *v in [self.expandedStack.arrangedSubviews copy]) {
+        [self.expandedStack removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+
+    UIColor *blueBg  = [UIColor colorWithRed:0.08 green:0.49 blue:0.88 alpha:0.78];
+    UIColor *greenBg = [UIColor colorWithRed:0.14 green:0.56 blue:0.36 alpha:0.74];
+    UIColor *keyBg   = [UIColor colorWithWhite:1.0 alpha:0.13];
+    UIColor *utilBg  = [UIColor colorWithWhite:1.0 alpha:0.10];
+
+    // 1. Slim Drag Grip + Mini Controls Header (kéo thả tự do 360°)
+    UILabel *gripLbl = [[UILabel alloc] init];
+    gripLbl.text = @"⠿";
+    gripLbl.font = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
+    gripLbl.textColor = [UIColor colorWithWhite:1.0 alpha:0.55];
+    [gripLbl setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+
+    self.statusLabel = [[UILabel alloc] init];
+    self.statusLabel.text = self.verticalLayout ? @"" : @"Kéo tự do";
+    self.statusLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
+    self.statusLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.55];
+    self.statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+
+    self.layoutBtn = [self makeMiniHeaderBtn:(self.verticalLayout ? @"⇔" : @"⇕") action:@selector(toggleLayoutMode)];
+    self.settingsBtn = [self makeMiniHeaderBtn:@"⚙" action:@selector(toggleSettingsDrawer)];
+    self.settingsBtn.backgroundColor = self.settingsExpanded
+        ? [UIColor colorWithRed:0.15 green:0.52 blue:0.95 alpha:0.65]
+        : [UIColor colorWithWhite:1.0 alpha:0.12];
+    UIButton *collapseBtn = [self makeMiniHeaderBtn:@"−" action:@selector(toggleCollapseTapped)];
+
+    NSMutableArray<UIView *> *hdrItems = [NSMutableArray arrayWithObject:gripLbl];
+    if (!self.verticalLayout) {
+        [hdrItems addObject:self.statusLabel];
+    } else {
+        UIView *spacer = [[UIView alloc] init];
+        [hdrItems addObject:spacer];
+    }
+    [hdrItems addObjectsFromArray:@[self.layoutBtn, self.settingsBtn, collapseBtn]];
+
+    UIStackView *headerRow = [[UIStackView alloc] initWithArrangedSubviews:hdrItems];
+    headerRow.axis = UILayoutConstraintAxisHorizontal;
+    headerRow.spacing = self.verticalLayout ? 3.0 : 5.0;
+    [headerRow.heightAnchor constraintEqualToConstant:21].active = YES;
+    [self.expandedStack addArrangedSubview:headerRow];
+
+    // 2. Main Keys
+    UIButton *scrollUpBtn = [self makeKeyButton:@"▲" color:blueBg font:[UIFont systemFontOfSize:16 weight:UIFontWeightBold] action:nil];
+    UIButton *scrollDownBtn = [self makeKeyButton:@"▼" color:blueBg font:[UIFont systemFontOfSize:16 weight:UIFontWeightBold] action:nil];
+    [self wireScrollHoldButton:scrollUpBtn isUp:YES];
+    [self wireScrollHoldButton:scrollDownBtn isUp:NO];
+
+    self.btnCopy  = [self makeKeyButton:@"Copy"  color:greenBg font:[UIFont systemFontOfSize:13 weight:UIFontWeightSemibold] action:@selector(tapCopy)];
+    self.btnPaste = [self makeKeyButton:@"Paste" color:greenBg font:[UIFont systemFontOfSize:13 weight:UIFontWeightSemibold] action:@selector(tapPaste)];
+
+    UIFont *subFont = [UIFont monospacedSystemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    self.btnCut   = [self makeKeyButton:@"^X"  color:keyBg font:subFont action:@selector(tapCut)];
+    self.btnUndo  = [self makeKeyButton:@"^Z"  color:keyBg font:subFont action:@selector(tapUndo)];
+    self.btnAll   = [self makeKeyButton:@"^A"  color:keyBg font:subFont action:@selector(tapSelectAll)];
+    UIButton *btnTab   = [self makeKeyButton:@"Tab" color:keyBg font:subFont action:@selector(tapTab)];
+    UIButton *btnEsc   = [self makeKeyButton:@"Esc" color:keyBg font:subFont action:@selector(tapEsc)];
+    UIButton *btnEnter = [self makeKeyButton:@"↵"   color:keyBg font:[UIFont systemFontOfSize:14 weight:UIFontWeightBold] action:@selector(tapEnter)];
+
+    if (!self.verticalLayout) {
+        // Horizontal Compact Dock: 2 hàng siêu gọn (vừa khít dải đen dưới màn hình PC!)
+        [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[scrollUpBtn, scrollDownBtn, self.btnCopy, self.btnPaste] height:35 spacing:5.0]];
+        [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[self.btnCut, self.btnUndo, self.btnAll, btnTab, btnEsc, btnEnter] height:28 spacing:4.5]];
+    } else {
+        // Vertical Compact Strip: gọn bằng nửa bản cũ
+        self.btnCopy.titleLabel.font = [UIFont monospacedSystemFontOfSize:12.5 weight:UIFontWeightBold];
+        self.btnPaste.titleLabel.font = [UIFont monospacedSystemFontOfSize:12.5 weight:UIFontWeightBold];
+        [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[scrollUpBtn, scrollDownBtn] height:34 spacing:5.0]];
+        [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[self.btnCopy, self.btnPaste] height:30 spacing:5.0]];
+        [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[self.btnCut, self.btnUndo] height:26 spacing:5.0]];
+        [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[self.btnAll, btnEsc] height:26 spacing:5.0]];
+        [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[btnTab, btnEnter] height:26 spacing:5.0]];
+    }
+
+    // 3. Collapsible Settings Drawer (ẩn mặc định để nút chính gọn gàng, bấm ⚙ để mở)
+    UIFont *uFont = [UIFont systemFontOfSize:10.5 weight:UIFontWeightSemibold];
+    self.modToggleBtn = [self makeKeyButton:@"⌃ Win" color:utilBg font:uFont action:@selector(toggleModifierMode)];
+    self.invertBtn    = [self makeKeyButton:@"⇅ Cuộn" color:utilBg font:uFont action:@selector(toggleInvertScroll)];
+    self.keyModeBtn   = [self makeKeyButton:[self currentKeyModeTitle] color:utilBg font:[UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightSemibold] action:@selector(toggleKeyMode)];
+    UIButton *inspectBtn = [self makeKeyButton:@"🔍" color:utilBg font:[UIFont systemFontOfSize:12] action:@selector(tapInspect)];
+
+    UIStackView *drawer = [[UIStackView alloc] init];
+    drawer.axis = UILayoutConstraintAxisVertical;
+    drawer.spacing = 4.0;
+    if (!self.verticalLayout) {
+        [drawer addArrangedSubview:[self makeRowWithViews:@[self.modToggleBtn, self.invertBtn, self.keyModeBtn, inspectBtn] height:25 spacing:5.0]];
+    } else {
+        [drawer addArrangedSubview:[self makeRowWithViews:@[self.modToggleBtn, self.invertBtn] height:24 spacing:4.0]];
+        [drawer addArrangedSubview:[self makeRowWithViews:@[self.keyModeBtn, inspectBtn] height:24 spacing:4.0]];
+    }
+    drawer.hidden = !self.settingsExpanded;
+    self.settingsContainer = drawer;
+    [self.expandedStack addArrangedSubview:drawer];
+
+    [self refreshShortcutLabels];
 }
 
 - (void)showFeedbackText:(NSString *)text {
-    self.toastLabel.text = [NSString stringWithFormat:@" %@ ", text];
-    [UIView animateWithDuration:0.12 animations:^{
-        self.toastLabel.alpha = 1.0;
-    }];
+    if (self.verticalLayout || !self.statusLabel) return;
+    self.feedbackToken++;
+    NSUInteger token = self.feedbackToken;
+    self.statusLabel.text = text;
+    self.statusLabel.textColor = [UIColor colorWithRed:0.35 green:0.92 blue:0.65 alpha:1.0];
+
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [UIView animateWithDuration:0.2 animations:^{
-            weakSelf.toastLabel.alpha = 0.0;
-        }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s || s.feedbackToken != token) return;
+        s.statusLabel.text = @"Kéo tự do";
+        s.statusLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.55];
     });
+}
+
+- (void)applySizeAnimated:(BOOL)animated savePosition:(BOOL)savePos {
+    CGSize targetSize = [self preferredPanelSize];
+    CGFloat targetRadius = self.collapsed ? 21.0 : 15.0;
+    CGFloat targetAlpha = self.collapsed ? 0.72 : 0.96;
+
+    self.collapsedButton.hidden = !self.collapsed;
+    self.expandedStack.hidden = self.collapsed;
+
+    void (^apply)(void) = ^{
+        CGPoint oldCenter = self.center;
+        CGRect f = self.frame;
+        f.size = targetSize;
+        self.frame = f;
+        if (oldCenter.x > 1.0 || oldCenter.y > 1.0) {
+            self.center = oldCenter;
+        }
+        self.layer.cornerRadius = targetRadius;
+        self.alpha = targetAlpha;
+        [self layoutIfNeeded];
+        if (self.onPositionChanged) self.onPositionChanged(savePos);
+    };
+
+    if (animated) {
+        [UIView animateWithDuration:0.22 delay:0 usingSpringWithDamping:0.84 initialSpringVelocity:0.6 options:UIViewAnimationOptionCurveEaseInOut animations:apply completion:nil];
+    } else {
+        apply();
+    }
 }
 
 #pragma mark - Scroll Hold Wiring
@@ -1385,6 +1508,7 @@ static int gADLastInjectedKeyCode = 0;
     [self.haptic impactOccurred];
     BOOL isUp = (sender.tag == 1);
     self.holdingScrollUp = isUp;
+    [self showFeedbackText:isUp ? @"▲ Cuộn lên" : @"▼ Cuộn xuống"];
     [[ADInputBridge shared] beginContinuousScrollUp:isUp];
 
     [self.scrollHoldTimer invalidate];
@@ -1412,7 +1536,7 @@ static int gADLastInjectedKeyCode = 0;
     [self.haptic impactOccurred];
     __weak typeof(self) weakSelf = self;
     [[ADInputBridge shared] sendShortcutKeyCode:code input:ch modifiers:mods completion:^(BOOL handled, NSString *route) {
-        NSString *msg = handled ? [NSString stringWithFormat:@"%@ (%@)", label, route] : @"No target";
+        NSString *msg = handled ? [NSString stringWithFormat:@"✓ %@", label] : @"Chưa vào phiên";
         [weakSelf showFeedbackText:msg];
     }];
 }
@@ -1426,13 +1550,31 @@ static int gADLastInjectedKeyCode = 0;
 - (void)tapTab       { [self sendKey:UIKeyboardHIDUsageKeyboardTab input:@"\t" mods:0 label:@"Tab"]; }
 - (void)tapEnter     { [self sendKey:UIKeyboardHIDUsageKeyboardReturnOrEnter input:@"\r" mods:0 label:@"Enter"]; }
 
+- (void)toggleLayoutMode {
+    [self.haptic impactOccurred];
+    self.verticalLayout = !self.verticalLayout;
+    [[NSUserDefaults standardUserDefaults] setBool:self.verticalLayout forKey:kPrefVerticalLayout];
+    [self rebuildExpandedUI];
+    [self applySizeAnimated:YES savePosition:YES];
+}
+
+- (void)toggleSettingsDrawer {
+    [self.haptic impactOccurred];
+    self.settingsExpanded = !self.settingsExpanded;
+    self.settingsContainer.hidden = !self.settingsExpanded;
+    self.settingsBtn.backgroundColor = self.settingsExpanded
+        ? [UIColor colorWithRed:0.15 green:0.52 blue:0.95 alpha:0.65]
+        : [UIColor colorWithWhite:1.0 alpha:0.12];
+    [self applySizeAnimated:YES savePosition:NO];
+}
+
 - (void)toggleModifierMode {
     [self.haptic impactOccurred];
     ADInputBridge *b = [ADInputBridge shared];
     b.useCommandModifier = !b.useCommandModifier;
     [[NSUserDefaults standardUserDefaults] setBool:b.useCommandModifier forKey:kPrefMacModifier];
-    [self.modToggleBtn setTitle:(b.useCommandModifier ? @"⌘ Mac" : @"⌃ Win") forState:UIControlStateNormal];
-    [self showFeedbackText:b.useCommandModifier ? @"Cmd Mode" : @"Ctrl Mode"];
+    [self refreshShortcutLabels];
+    [self showFeedbackText:b.useCommandModifier ? @"⌘ Mac Mode" : @"⌃ Win Mode"];
 }
 
 - (void)toggleInvertScroll {
@@ -1440,17 +1582,17 @@ static int gADLastInjectedKeyCode = 0;
     ADInputBridge *b = [ADInputBridge shared];
     b.invertScroll = !b.invertScroll;
     [[NSUserDefaults standardUserDefaults] setBool:b.invertScroll forKey:kPrefInvertScroll];
-    [self.invertBtn setTitle:(b.invertScroll ? @"⇅Đảo" : @"⇅") forState:UIControlStateNormal];
-    [self showFeedbackText:b.invertScroll ? @"Đảo cuộn" : @"Cuộn chuẩn"];
+    [self refreshShortcutLabels];
+    [self showFeedbackText:b.invertScroll ? @"⇅ Đảo cuộn" : @"⇅ Cuộn chuẩn"];
 }
 
 - (void)toggleKeyMode {
     [self.haptic impactOccurred];
     ADInputBridge *b = [ADInputBridge shared];
     b.keyDispatchMode = (b.keyDispatchMode + 1) % 3;
-    NSArray<NSString *> *titles = @[@"K:Core", @"K:Proc", @"K:Cmd"];
-    NSArray<NSString *> *toasts = @[@"injectKeyCode", @"processKey", @"keyEvent"];
-    [self.keyModeBtn setTitle:titles[b.keyDispatchMode] forState:UIControlStateNormal];
+    [[NSUserDefaults standardUserDefaults] setInteger:b.keyDispatchMode forKey:kPrefKeyMode];
+    [self refreshShortcutLabels];
+    NSArray<NSString *> *toasts = @[@"Mode: Core", @"Mode: Proc", @"Mode: Cmd"];
     [self showFeedbackText:toasts[b.keyDispatchMode]];
 }
 
@@ -1458,7 +1600,7 @@ static int gADLastInjectedKeyCode = 0;
     [self.haptic impactOccurred];
     NSString *report = [[ADInputBridge shared] dumpRuntimeHierarchy];
     UIPasteboard.generalPasteboard.string = report ?: @"";
-    [self showFeedbackText:@"Copied Log!"];
+    [self showFeedbackText:@"✓ Copied Log"];
 
     UIWindow *win = [[ADInputBridge shared] anyDeskMainWindow];
     UIViewController *topVC = win.rootViewController;
@@ -1475,7 +1617,7 @@ static int gADLastInjectedKeyCode = 0;
     }
 }
 
-#pragma mark - Collapse / Expand & Dragging
+#pragma mark - Collapse / Expand & Free 360° Dragging
 
 - (void)toggleCollapseTapped {
     [self.haptic impactOccurred];
@@ -1485,28 +1627,7 @@ static int gADLastInjectedKeyCode = 0;
 - (void)setCollapsed:(BOOL)collapsed animated:(BOOL)animated {
     _collapsed = collapsed;
     [[NSUserDefaults standardUserDefaults] setBool:collapsed forKey:kPrefCollapsed];
-
-    CGSize targetSize = collapsed ? CGSizeMake(44, 44) : CGSizeMake(114, 296);
-    CGFloat targetRadius = collapsed ? 22.0 : 16.0;
-    CGFloat targetAlpha = collapsed ? 0.65 : 0.96;
-
-    self.collapsedButton.hidden = !collapsed;
-    self.expandedStack.hidden = collapsed;
-
-    void (^apply)(void) = ^{
-        CGRect f = self.frame;
-        f.size = targetSize;
-        self.frame = f;
-        self.layer.cornerRadius = targetRadius;
-        self.alpha = targetAlpha;
-        if (self.onSnapNeeded) self.onSnapNeeded();
-    };
-
-    if (animated) {
-        [UIView animateWithDuration:0.22 delay:0 usingSpringWithDamping:0.82 initialSpringVelocity:0.6 options:UIViewAnimationOptionCurveEaseInOut animations:apply completion:nil];
-    } else {
-        apply();
-    }
+    [self applySizeAnimated:animated savePosition:NO];
 }
 
 - (void)handleDrag:(UIPanGestureRecognizer *)gr {
@@ -1514,6 +1635,7 @@ static int gADLastInjectedKeyCode = 0;
     if (!container) return;
 
     if (gr.state == UIGestureRecognizerStateBegan) {
+        [self scrollTouchEnd:nil];
         self.alpha = 1.0;
     } else if (gr.state == UIGestureRecognizerStateChanged) {
         CGPoint delta = [gr translationInView:container];
@@ -1523,58 +1645,85 @@ static int gADLastInjectedKeyCode = 0;
         self.center = c;
         [gr setTranslation:CGPointZero inView:container];
     } else if (gr.state == UIGestureRecognizerStateEnded || gr.state == UIGestureRecognizerStateCancelled) {
-        if (self.onSnapNeeded) {
-            [UIView animateWithDuration:0.25 delay:0 usingSpringWithDamping:0.78 initialSpringVelocity:0.5 options:UIViewAnimationOptionCurveEaseOut animations:^{
-                self.onSnapNeeded();
-                self.alpha = self.collapsed ? 0.65 : 0.96;
-            } completion:nil];
-        }
+        [UIView animateWithDuration:0.18 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+            if (self.onPositionChanged) self.onPositionChanged(YES);
+            self.alpha = self.collapsed ? 0.72 : 0.96;
+        } completion:nil];
     }
 }
 
 @end
 
 // ============================================================================
-// 6. DIRECT KEY-WINDOW OVERLAY MANAGER & LOGOS HOOKS
-//    Gắn trực tiếp ADFloatingPanelView lên UIWindow chính của AnyDesk
-//    (không dùng UIWindow phụ nên không bao giờ bị ẩn trên app non-Scene / iOS 16+)
+// 6. DIRECT KEY-WINDOW OVERLAY MANAGER (FREE POSITIONING ANYWHERE ON SCREEN)
 // ============================================================================
 
 static ADFloatingPanelView *gPanelView = nil;
 static BOOL gPanelPositioned = NO;
+static CGSize gLastWindowSize = {0, 0};
 
 static void ADHSnapPanelInWindow(UIWindow *win, BOOL restoreSaved) {
     if (!gPanelView || !win) return;
     CGRect bounds = win.bounds;
     if (bounds.size.width < 120.0 || bounds.size.height < 120.0) return;
 
+    BOOL rotated = (gLastWindowSize.width > 0 &&
+                    (fabs(bounds.size.width - gLastWindowSize.width) > 2.0 ||
+                     fabs(bounds.size.height - gLastWindowSize.height) > 2.0));
+    gLastWindowSize = bounds.size;
+
     UIEdgeInsets safe = win.safeAreaInsets;
-    CGFloat margin = 8.0;
+    CGFloat margin = 6.0;
     CGRect f = gPanelView.frame;
 
+    CGFloat minX = safe.left + margin;
+    CGFloat maxX = MAX(minX, bounds.size.width - safe.right - f.size.width - margin);
+    CGFloat minY = safe.top + margin;
+    CGFloat maxY = MAX(minY, bounds.size.height - safe.bottom - f.size.height - margin);
+
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    BOOL snapRight = YES;
+    CGFloat x = 0;
     CGFloat y = 0;
 
-    if (restoreSaved || !gPanelPositioned) {
-        snapRight = ([ud objectForKey:kPrefEdgeRight] != nil) ? [ud boolForKey:kPrefEdgeRight] : YES;
-        CGFloat yRatio = ([ud objectForKey:kPrefYRatio] != nil) ? [ud doubleForKey:kPrefYRatio] : 0.30;
-        CGFloat minY = safe.top + margin + 40.0;
-        CGFloat maxY = MAX(minY, bounds.size.height - safe.bottom - f.size.height - margin);
+    if (restoreSaved || !gPanelPositioned || rotated) {
+        // Mặc định: căn giữa ngang (0.50) và nằm gọn ở dải đen bên dưới màn hình PC (0.90)
+        CGFloat xRatio = ([ud objectForKey:kPrefPosXRatio] != nil) ? [ud doubleForKey:kPrefPosXRatio] : 0.50;
+        CGFloat yRatio = ([ud objectForKey:kPrefPosYRatio] != nil) ? [ud doubleForKey:kPrefPosYRatio] : 0.90;
+        x = minX + (maxX - minX) * MAX(0.0, MIN(1.0, xRatio));
         y = minY + (maxY - minY) * MAX(0.0, MIN(1.0, yRatio));
         gPanelPositioned = YES;
     } else {
-        snapRight = CGRectGetMidX(f) >= (bounds.size.width * 0.5);
-        CGFloat minY = safe.top + margin;
-        CGFloat maxY = MAX(minY, bounds.size.height - safe.bottom - f.size.height - margin);
+        // Giữ nguyên đúng chỗ user vừa thả tay (không ép dính mép trái/phải!), chỉ kẹp gọn trong màn hình
+        x = MAX(minX, MIN(maxX, f.origin.x));
         y = MAX(minY, MIN(maxY, f.origin.y));
-        CGFloat ratio = (maxY > minY) ? ((y - minY) / (maxY - minY)) : 0.30;
-        [ud setBool:snapRight forKey:kPrefEdgeRight];
-        [ud setDouble:ratio forKey:kPrefYRatio];
     }
 
-    CGFloat x = snapRight ? (bounds.size.width - safe.right - f.size.width - margin) : (safe.left + margin);
     gPanelView.frame = CGRectMake(x, y, f.size.width, f.size.height);
+}
+
+static void ADHSavePanelPosition(UIWindow *win) {
+    if (!gPanelView || !win) return;
+    CGRect bounds = win.bounds;
+    if (bounds.size.width < 120.0 || bounds.size.height < 120.0) return;
+
+    UIEdgeInsets safe = win.safeAreaInsets;
+    CGFloat margin = 6.0;
+    CGRect f = gPanelView.frame;
+
+    CGFloat minX = safe.left + margin;
+    CGFloat maxX = MAX(minX, bounds.size.width - safe.right - f.size.width - margin);
+    CGFloat minY = safe.top + margin;
+    CGFloat maxY = MAX(minY, bounds.size.height - safe.bottom - f.size.height - margin);
+
+    CGFloat x = MAX(minX, MIN(maxX, f.origin.x));
+    CGFloat y = MAX(minY, MIN(maxY, f.origin.y));
+    gPanelView.frame = CGRectMake(x, y, f.size.width, f.size.height);
+
+    CGFloat xRatio = (maxX > minX) ? ((x - minX) / (maxX - minX)) : 0.50;
+    CGFloat yRatio = (maxY > minY) ? ((y - minY) / (maxY - minY)) : 0.90;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setDouble:xRatio forKey:kPrefPosXRatio];
+    [ud setDouble:yRatio forKey:kPrefPosYRatio];
 }
 
 static void ADHAttachFloatingPanelIfNeeded(void) {
@@ -1583,10 +1732,14 @@ static void ADHAttachFloatingPanelIfNeeded(void) {
 
     if (!gPanelView) {
         gPanelView = [[ADFloatingPanelView alloc] init];
-        gPanelView.onSnapNeeded = ^{
+        gPanelView.onPositionChanged = ^(BOOL saveNow) {
             UIWindow *w = (UIWindow *)gPanelView.superview;
             if ([w isKindOfClass:[UIWindow class]]) {
-                ADHSnapPanelInWindow(w, NO);
+                if (saveNow) {
+                    ADHSavePanelPosition(w);
+                } else {
+                    ADHSnapPanelInWindow(w, NO);
+                }
             }
         };
     }
