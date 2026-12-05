@@ -36,7 +36,7 @@ static NSString *const kPrefMacModifier    = @"ADH_MacModifier";
 static NSString *const kPrefInvertScroll   = @"ADH_InvertScroll";
 static NSString *const kPrefVerticalLayout = @"ADH_VerticalLayout";
 static NSString *const kPrefKeyMode        = @"ADH_KeyMode";
-static NSString *const kPrefShotUseR       = @"ADH_ShotUseR";
+static NSString *const kPrefShotMode       = @"ADH_ShotMode";
 
 // ============================================================================
 // 2. SYNTHETIC UIKIT HARDWARE KEYBOARD PROXIES (UIKey / UIPress / UIPressesEvent)
@@ -193,7 +193,7 @@ static int gADLastInjectedKeyCode = 0;
 @property (nonatomic, strong) ADHScrollPanProxy *activeHoldProxy;
 @property (nonatomic, assign) BOOL invertScroll;
 @property (nonatomic, assign) BOOL useCommandModifier;
-@property (nonatomic, assign) BOOL screenshotUseR;
+@property (nonatomic, assign) NSInteger screenshotMode; // 0 = PrintScreen (Win11 Snipping Tool), 1 = Win+Shift+S, 2 = Win+Shift+R
 @property (nonatomic, assign) NSInteger keyDispatchMode; // 0 = KBHelper.injectKeyCode, 1 = KBHelper.processKey, 2 = remoteVC.keyEvent:
 
 + (instancetype)shared;
@@ -205,11 +205,12 @@ static int gADLastInjectedKeyCode = 0;
 - (UIPanGestureRecognizer *)findAnyDeskScrollGestureOnVC:(UIViewController *)remoteVC outView:(UIView * _Nullable * _Nullable)outView;
 - (UIPanGestureRecognizer *)findTwoFingerPanGestureOnCanvas:(UIView * _Nullable * _Nullable)outView;
 
-// Keyboard shortcuts
+// Keyboard shortcuts & native remote keyboard toggle
 - (void)sendShortcutKeyCode:(UIKeyboardHIDUsage)keyCode
                       input:(NSString *)input
                   modifiers:(UIKeyModifierFlags)modifiers
                  completion:(void (^ _Nullable)(BOOL handled, NSString *route))completion;
+- (NSInteger)toggleRemoteKeyboard; // 1 = opened, 0 = hidden, -1 = not in session
 
 // Mouse wheel scroll (single tick & continuous hold)
 - (void)sendSingleScrollUp:(BOOL)scrollUp;
@@ -231,7 +232,7 @@ static int gADLastInjectedKeyCode = 0;
         NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
         instance.invertScroll = [ud boolForKey:kPrefInvertScroll];
         instance.useCommandModifier = [ud boolForKey:kPrefMacModifier];
-        instance.screenshotUseR = [ud boolForKey:kPrefShotUseR];
+        instance.screenshotMode = ([ud objectForKey:kPrefShotMode] != nil) ? ([ud integerForKey:kPrefShotMode] % 3) : 0;
         instance.keyDispatchMode = ([ud objectForKey:kPrefKeyMode] != nil) ? ([ud integerForKey:kPrefKeyMode] % 3) : 0;
     });
     return instance;
@@ -947,7 +948,8 @@ static int gADLastInjectedKeyCode = 0;
     }
 
     // Tier 1C (K:Proc hoặc tự động fallback khi có Shift/Win/Ctrl chưa map):
-    // Gửi đầy đủ chuỗi processKey: (Mod1 DOWN -> Mod2 DOWN -> Key DOWN -> 65ms -> Key UP -> Mod2 UP -> Mod1 UP)!
+    // Tách nhịp chuẩn phần cứng (Mod DOWN -> 20ms -> Raw Key DOWN -> 70ms -> Raw Key UP -> 20ms -> Mod UP)
+    // và ưu tiên gửi raw scan code (injectKeyCode:) / characters="" cho phím chính để Windows KHÔNG bật Start Menu!
     if (self.keyDispatchMode <= 1 && kbHelper && drawingArea != NULL && [kbHelper respondsToSelector:procKeySel]) {
         NSMutableArray<ADHKeyProxy *> *modProxies = [NSMutableArray array];
         UIKeyModifierFlags accumFlags = 0;
@@ -960,26 +962,52 @@ static int gADLastInjectedKeyCode = 0;
             mp.charactersIgnoringModifiers = @"";
             [modProxies addObject:mp];
         }
+
+        int mappedMainRaw = ([kbHelper respondsToSelector:mapSel] && [kbHelper respondsToSelector:injectSel])
+            ? ((int (*)(id, SEL, NSInteger))objc_msgSend)(kbHelper, mapSel, (NSInteger)keyCode) : 0;
+        BOOL preferRawMain = (mappedMainRaw != 0 && (modifiers & (UIKeyModifierCommand | UIKeyModifierControl | UIKeyModifierAlternate)) != 0);
+
         ADHKeyProxy *kProxy = [[ADHKeyProxy alloc] init];
         kProxy.keyCode = keyCode;
         kProxy.modifierFlags = modifiers;
-        kProxy.characters = input ?: @"";
-        kProxy.charactersIgnoringModifiers = input ?: @"";
+        kProxy.characters = hasMod ? @"" : (input ?: @"");
+        kProxy.charactersIgnoringModifiers = hasMod ? @"" : (input ?: @"");
 
         @try {
             for (ADHKeyProxy *mp in modProxies) {
                 ((void (*)(id, SEL, id, BOOL, void *))objc_msgSend)(kbHelper, procKeySel, (id)mp, NO, drawingArea);
             }
-            ((void (*)(id, SEL, id, BOOL, void *))objc_msgSend)(kbHelper, procKeySel, (id)kProxy, NO, drawingArea);
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.065 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+
+            int64_t modSettleNs = hasMod ? (int64_t)(0.022 * NSEC_PER_SEC) : 0;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, modSettleNs), dispatch_get_main_queue(), ^{
                 @try {
-                    ((void (*)(id, SEL, id, BOOL, void *))objc_msgSend)(kbHelper, procKeySel, (id)kProxy, YES, drawingArea);
-                    for (NSInteger i = (NSInteger)modProxies.count - 1; i >= 0; i--) {
-                        ADHKeyProxy *mp = modProxies[(NSUInteger)i];
-                        ((void (*)(id, SEL, id, BOOL, void *))objc_msgSend)(kbHelper, procKeySel, (id)mp, YES, drawingArea);
+                    if (preferRawMain) {
+                        ((void (*)(id, SEL, int, void *, BOOL))objc_msgSend)(kbHelper, injectSel, mappedMainRaw, drawingArea, NO);
+                    } else {
+                        ((void (*)(id, SEL, id, BOOL, void *))objc_msgSend)(kbHelper, procKeySel, (id)kProxy, NO, drawingArea);
                     }
                 } @catch (NSException *ex) {}
-                if (completion) completion(YES, @"ProcKey");
+
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.070 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    @try {
+                        if (preferRawMain) {
+                            ((void (*)(id, SEL, int, void *, BOOL))objc_msgSend)(kbHelper, injectSel, mappedMainRaw, drawingArea, YES);
+                        } else {
+                            ((void (*)(id, SEL, id, BOOL, void *))objc_msgSend)(kbHelper, procKeySel, (id)kProxy, YES, drawingArea);
+                        }
+                    } @catch (NSException *ex) {}
+
+                    int64_t modRelNs = hasMod ? (int64_t)(0.022 * NSEC_PER_SEC) : 0;
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, modRelNs), dispatch_get_main_queue(), ^{
+                        @try {
+                            for (NSInteger i = (NSInteger)modProxies.count - 1; i >= 0; i--) {
+                                ADHKeyProxy *mp = modProxies[(NSUInteger)i];
+                                ((void (*)(id, SEL, id, BOOL, void *))objc_msgSend)(kbHelper, procKeySel, (id)mp, YES, drawingArea);
+                            }
+                        } @catch (NSException *ex) {}
+                        if (completion) completion(YES, preferRawMain ? @"Mod+Raw" : @"ProcKey");
+                    });
+                });
             });
             return;
         } @catch (NSException *ex) {
@@ -1072,6 +1100,54 @@ static int gADLastInjectedKeyCode = 0;
     });
 }
 
+- (NSInteger)toggleRemoteKeyboard {
+    UIViewController *remoteVC = [self findRemoteDeskRenderVC];
+    if (!remoteVC) return -1;
+
+    BOOL focused = NO;
+    SEL focusSel = NSSelectorFromString(@"isKeyboardFocused");
+    if ([remoteVC respondsToSelector:focusSel]) {
+        focused = ((BOOL (*)(id, SEL))objc_msgSend)(remoteVC, focusSel);
+    }
+    UIResponder *kbInput = nil;
+    SEL kbInSel = NSSelectorFromString(@"keyboardInput");
+    if ([remoteVC respondsToSelector:kbInSel]) {
+        id obj = ((id (*)(id, SEL))objc_msgSend)(remoteVC, kbInSel);
+        if ([obj isKindOfClass:[UIResponder class]]) {
+            kbInput = (UIResponder *)obj;
+            if (kbInput.isFirstResponder) focused = YES;
+        }
+    }
+
+    @try {
+        if (focused) {
+            SEL hideSel = NSSelectorFromString(@"hideKeyboard");
+            if ([remoteVC respondsToSelector:hideSel]) {
+                ((void (*)(id, SEL))objc_msgSend)(remoteVC, hideSel);
+            }
+            if (kbInput && kbInput.isFirstResponder) {
+                [kbInput resignFirstResponder];
+            }
+            return 0;
+        } else {
+            SEL showSel = NSSelectorFromString(@"showKeyboard");
+            SEL menuSel = NSSelectorFromString(@"menuKeyboardPressed");
+            if ([remoteVC respondsToSelector:showSel]) {
+                ((void (*)(id, SEL))objc_msgSend)(remoteVC, showSel);
+            } else if ([remoteVC respondsToSelector:menuSel]) {
+                ((void (*)(id, SEL))objc_msgSend)(remoteVC, menuSel);
+            }
+            if (kbInput && !kbInput.isFirstResponder) {
+                [kbInput becomeFirstResponder];
+            }
+            return 1;
+        }
+    } @catch (NSException *ex) {
+        ADHLog(@"[WARN] toggleRemoteKeyboard exception: %@", ex.reason);
+    }
+    return -1;
+}
+
 #pragma mark - Built-in Runtime Hierarchy & Gesture Inspector
 
 - (void)appendMethodsOfClass:(Class)cls into:(NSMutableString *)out limit:(int)limit {
@@ -1092,7 +1168,7 @@ static int gADLastInjectedKeyCode = 0;
 }
 
 - (NSString *)dumpRuntimeHierarchy {
-    NSMutableString *out = [NSMutableString stringWithString:@"===== [AnyDeskHelper v1.1.0 Inspector] =====\n"];
+    NSMutableString *out = [NSMutableString stringWithString:@"===== [AnyDeskHelper v1.1.1 Inspector] =====\n"];
     UIWindow *mainWin = [self anyDeskMainWindow];
     UIViewController *topVC = [self topViewControllerFrom:mainWin.rootViewController];
     UIViewController *remoteVC = [self findRemoteDeskRenderVC];
@@ -1145,9 +1221,10 @@ static int gADLastInjectedKeyCode = 0;
         int mV     = ((int (*)(id, SEL, NSInteger))objc_msgSend)(kbHelper, mapSel, (NSInteger)UIKeyboardHIDUsageKeyboardV);
         int mS     = ((int (*)(id, SEL, NSInteger))objc_msgSend)(kbHelper, mapSel, (NSInteger)UIKeyboardHIDUsageKeyboardS);
         int mR     = ((int (*)(id, SEL, NSInteger))objc_msgSend)(kbHelper, mapSel, (NSInteger)UIKeyboardHIDUsageKeyboardR);
+        int mPrt   = ((int (*)(id, SEL, NSInteger))objc_msgSend)(kbHelper, mapSel, (NSInteger)UIKeyboardHIDUsageKeyboardPrintScreen);
         int mEsc   = ((int (*)(id, SEL, NSInteger))objc_msgSend)(kbHelper, mapSel, (NSInteger)UIKeyboardHIDUsageKeyboardEscape);
         int mEnt   = ((int (*)(id, SEL, NSInteger))objc_msgSend)(kbHelper, mapSel, (NSInteger)UIKeyboardHIDUsageKeyboardReturnOrEnter);
-        [out appendFormat:@"mappedKeyCode : Ctrl=%d Cmd=%d Shift=%d C=%d V=%d S=%d R=%d Esc=%d Enter=%d\n", mCtrl, mCmd, mShift, mC, mV, mS, mR, mEsc, mEnt];
+        [out appendFormat:@"mappedKeyCode : Ctrl=%d Cmd=%d Shift=%d C=%d V=%d S=%d R=%d PrtSc=%d Esc=%d Enter=%d\n", mCtrl, mCmd, mShift, mC, mV, mS, mR, mPrt, mEsc, mEnt];
     }
 
     // Dump ALL ivars of RemoteDeskRenderViewController
@@ -1250,6 +1327,7 @@ static int gADLastInjectedKeyCode = 0;
 @property (nonatomic, strong) UIButton *btnCopy;
 @property (nonatomic, strong) UIButton *btnPaste;
 @property (nonatomic, strong) UIButton *btnShot;
+@property (nonatomic, strong) UIButton *btnKeyboard;
 @property (nonatomic, strong) UIButton *btnCut;
 @property (nonatomic, strong) UIButton *btnUndo;
 @property (nonatomic, strong) UIButton *btnAll;
@@ -1320,9 +1398,9 @@ static int gADLastInjectedKeyCode = 0;
         return CGSizeMake(44, 44);
     }
     if (self.verticalLayout) {
-        return CGSizeMake(112, self.settingsExpanded ? 324 : 236);
+        return CGSizeMake(114, self.settingsExpanded ? 354 : 266);
     }
-    return CGSizeMake(336, self.settingsExpanded ? 137 : 106);
+    return CGSizeMake(348, self.settingsExpanded ? 137 : 106);
 }
 
 - (void)buildCollapsedUI {
@@ -1403,6 +1481,12 @@ static int gADLastInjectedKeyCode = 0;
     return titles[(m >= 0 && m < 3) ? m : 0];
 }
 
+- (NSString *)currentShotModeTitle {
+    NSArray<NSString *> *titles = @[@"📷PrtSc", @"📷W⇧S", @"📷W⇧R"];
+    NSInteger m = [ADInputBridge shared].screenshotMode;
+    return titles[(m >= 0 && m < 3) ? m : 0];
+}
+
 - (void)refreshShortcutLabels {
     NSString *p = [self modPrefix];
     if (self.verticalLayout) {
@@ -1416,7 +1500,7 @@ static int gADLastInjectedKeyCode = 0;
     [self.btnUndo setTitle:[NSString stringWithFormat:@"%@Z", p] forState:UIControlStateNormal];
     [self.btnAll setTitle:[NSString stringWithFormat:@"%@A", p] forState:UIControlStateNormal];
     [self.modToggleBtn setTitle:([ADInputBridge shared].useCommandModifier ? @"⌘ Mac" : @"⌃ Win") forState:UIControlStateNormal];
-    [self.shotModeBtn setTitle:([ADInputBridge shared].screenshotUseR ? @"📷W⇧R" : @"📷W⇧S") forState:UIControlStateNormal];
+    [self.shotModeBtn setTitle:[self currentShotModeTitle] forState:UIControlStateNormal];
     [self.invertBtn setTitle:([ADInputBridge shared].invertScroll ? @"⇅ Đảo" : @"⇅ Cuộn") forState:UIControlStateNormal];
     [self.keyModeBtn setTitle:[self currentKeyModeTitle] forState:UIControlStateNormal];
 }
@@ -1430,6 +1514,7 @@ static int gADLastInjectedKeyCode = 0;
     UIColor *blueBg   = [UIColor colorWithRed:0.08 green:0.49 blue:0.88 alpha:0.78];
     UIColor *greenBg  = [UIColor colorWithRed:0.14 green:0.56 blue:0.36 alpha:0.74];
     UIColor *amberBg  = [UIColor colorWithRed:0.86 green:0.50 blue:0.10 alpha:0.78];
+    UIColor *tealBg   = [UIColor colorWithRed:0.06 green:0.58 blue:0.64 alpha:0.80];
     UIColor *indigoBg = [UIColor colorWithRed:0.36 green:0.34 blue:0.78 alpha:0.72];
     UIColor *keyBg    = [UIColor colorWithWhite:1.0 alpha:0.13];
     UIColor *utilBg   = [UIColor colorWithWhite:1.0 alpha:0.10];
@@ -1475,9 +1560,10 @@ static int gADLastInjectedKeyCode = 0;
     [self wireScrollHoldButton:scrollUpBtn isUp:YES];
     [self wireScrollHoldButton:scrollDownBtn isUp:NO];
 
-    self.btnCopy  = [self makeKeyButton:@"Copy"  color:greenBg font:[UIFont systemFontOfSize:13 weight:UIFontWeightSemibold] action:@selector(tapCopy)];
-    self.btnPaste = [self makeKeyButton:@"Paste" color:greenBg font:[UIFont systemFontOfSize:13 weight:UIFontWeightSemibold] action:@selector(tapPaste)];
-    self.btnShot  = [self makeKeyButton:@"📷"    color:amberBg font:[UIFont systemFontOfSize:16 weight:UIFontWeightSemibold] action:@selector(tapScreenshot)];
+    self.btnCopy     = [self makeKeyButton:@"Copy"  color:greenBg font:[UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold] action:@selector(tapCopy)];
+    self.btnPaste    = [self makeKeyButton:@"Paste" color:greenBg font:[UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold] action:@selector(tapPaste)];
+    self.btnShot     = [self makeKeyButton:@"📷"    color:amberBg font:[UIFont systemFontOfSize:16 weight:UIFontWeightSemibold] action:@selector(tapScreenshot)];
+    self.btnKeyboard = [self makeKeyButton:@"⌨"     color:tealBg  font:[UIFont systemFontOfSize:17 weight:UIFontWeightSemibold] action:@selector(tapKeyboardToggle)];
     UILongPressGestureRecognizer *shotHold = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(longPressScreenshot:)];
     shotHold.minimumPressDuration = 0.45;
     [self.btnShot addGestureRecognizer:shotHold];
@@ -1492,8 +1578,8 @@ static int gADLastInjectedKeyCode = 0;
     UIButton *btnEnter      = [self makeKeyButton:@"↵"   color:keyBg font:[UIFont systemFontOfSize:14 weight:UIFontWeightBold] action:@selector(tapEnter)];
 
     if (!self.verticalLayout) {
-        // Horizontal Compact Dock: 2 hàng siêu gọn (vừa khít dải đen dưới màn hình PC!)
-        [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[scrollUpBtn, scrollDownBtn, self.btnCopy, self.btnPaste, self.btnShot] height:35 spacing:4.5]];
+        // Horizontal Compact Dock: 2 hàng siêu gọn (6 nút chính + 7 phím tắt)
+        [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[scrollUpBtn, scrollDownBtn, self.btnCopy, self.btnPaste, self.btnShot, self.btnKeyboard] height:35 spacing:4.0]];
         [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[self.btnCut, self.btnUndo, self.btnAll, btnTab, btnEsc, btnShiftEnter, btnEnter] height:28 spacing:4.0]];
     } else {
         // Vertical Compact Strip
@@ -1501,16 +1587,17 @@ static int gADLastInjectedKeyCode = 0;
         self.btnPaste.titleLabel.font = [UIFont monospacedSystemFontOfSize:12.5 weight:UIFontWeightBold];
         [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[scrollUpBtn, scrollDownBtn] height:34 spacing:5.0]];
         [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[self.btnCopy, self.btnPaste] height:30 spacing:5.0]];
+        [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[self.btnKeyboard, self.btnShot] height:28 spacing:5.0]];
         [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[self.btnCut, self.btnUndo] height:26 spacing:5.0]];
         [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[self.btnAll, btnEsc] height:26 spacing:5.0]];
-        [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[btnTab, self.btnShot] height:26 spacing:5.0]];
-        [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[btnShiftEnter, btnEnter] height:26 spacing:5.0]];
+        [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[btnTab, btnShiftEnter] height:26 spacing:5.0]];
+        [self.expandedStack addArrangedSubview:[self makeRowWithViews:@[btnEnter] height:26 spacing:5.0]];
     }
 
     // 3. Collapsible Settings Drawer (ẩn mặc định để nút chính gọn gàng, bấm ⚙ để mở)
     UIFont *uFont = [UIFont systemFontOfSize:10.5 weight:UIFontWeightSemibold];
     self.modToggleBtn = [self makeKeyButton:@"⌃ Win" color:utilBg font:uFont action:@selector(toggleModifierMode)];
-    self.shotModeBtn  = [self makeKeyButton:@"📷W⇧S" color:utilBg font:uFont action:@selector(toggleScreenshotMode)];
+    self.shotModeBtn  = [self makeKeyButton:[self currentShotModeTitle] color:utilBg font:uFont action:@selector(toggleScreenshotMode)];
     self.invertBtn    = [self makeKeyButton:@"⇅ Cuộn" color:utilBg font:uFont action:@selector(toggleInvertScroll)];
     self.keyModeBtn   = [self makeKeyButton:[self currentKeyModeTitle] color:utilBg font:[UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightSemibold] action:@selector(toggleKeyMode)];
     UIButton *inspectBtn = [self makeKeyButton:@"🔍" color:utilBg font:[UIFont systemFontOfSize:12] action:@selector(tapInspect)];
@@ -1639,42 +1726,62 @@ static int gADLastInjectedKeyCode = 0;
 - (void)tapEnter      { [self sendKey:UIKeyboardHIDUsageKeyboardReturnOrEnter input:@"\r" mods:0 label:@"Enter"]; }
 - (void)tapShiftEnter { [self sendKey:UIKeyboardHIDUsageKeyboardReturnOrEnter input:@"\r" mods:UIKeyModifierShift label:@"⇧↵ Xuống dòng"]; }
 
-- (void)fireScreenshotUseR:(BOOL)useR {
-    UIKeyModifierFlags mods = UIKeyModifierCommand | UIKeyModifierShift;
+- (void)fireScreenshotMode:(NSInteger)mode {
     if ([ADInputBridge shared].useCommandModifier) {
-        // macOS: Cmd+Shift+4 (chụp vùng) / Cmd+Shift+5 (quay/chụp)
-        if (useR) {
+        // macOS: Cmd+Shift+4 (chụp vùng) / Cmd+Shift+5 (chụp & quay)
+        UIKeyModifierFlags mods = UIKeyModifierCommand | UIKeyModifierShift;
+        if (mode == 2) {
             [self sendKey:UIKeyboardHIDUsageKeyboard5 input:@"5" mods:mods label:@"📷 ⌘⇧5"];
         } else {
             [self sendKey:UIKeyboardHIDUsageKeyboard4 input:@"4" mods:mods label:@"📷 ⌘⇧4"];
         }
+        return;
+    }
+
+    // Windows 11:
+    //   mode 0 = PrintScreen (mở thẳng Snipping Tool chụp ảnh — KHÔNG dùng phím Win nên không bao giờ bật Start Menu!)
+    //   mode 1 = Win+Shift+S (tách nhịp raw scan code — chụp ảnh Snipping Tool)
+    //   mode 2 = Win+Shift+R (tách nhịp raw scan code — quay màn hình)
+    if (mode == 0) {
+        [self sendKey:UIKeyboardHIDUsageKeyboardPrintScreen input:@"" mods:0 label:@"📷 PrintScreen"];
+    } else if (mode == 1) {
+        [self sendKey:UIKeyboardHIDUsageKeyboardS input:@"" mods:(UIKeyModifierCommand | UIKeyModifierShift) label:@"📷 Win⇧S"];
     } else {
-        // Windows 11: Win+Shift+S (chụp ảnh Snipping Tool) / Win+Shift+R (quay màn hình)
-        if (useR) {
-            [self sendKey:UIKeyboardHIDUsageKeyboardR input:@"r" mods:mods label:@"📷 Win⇧R"];
-        } else {
-            [self sendKey:UIKeyboardHIDUsageKeyboardS input:@"s" mods:mods label:@"📷 Win⇧S"];
-        }
+        [self sendKey:UIKeyboardHIDUsageKeyboardR input:@"" mods:(UIKeyModifierCommand | UIKeyModifierShift) label:@"📷 Win⇧R"];
     }
 }
 
 - (void)tapScreenshot {
-    [self fireScreenshotUseR:[ADInputBridge shared].screenshotUseR];
+    [self fireScreenshotMode:[ADInputBridge shared].screenshotMode];
 }
 
 - (void)longPressScreenshot:(UILongPressGestureRecognizer *)gr {
     if (gr.state == UIGestureRecognizerStateBegan) {
-        [self fireScreenshotUseR:![ADInputBridge shared].screenshotUseR];
+        NSInteger alt = ([ADInputBridge shared].screenshotMode == 0) ? 1 : 0;
+        [self fireScreenshotMode:alt];
     }
 }
 
 - (void)toggleScreenshotMode {
     [self.haptic impactOccurred];
     ADInputBridge *b = [ADInputBridge shared];
-    b.screenshotUseR = !b.screenshotUseR;
-    [[NSUserDefaults standardUserDefaults] setBool:b.screenshotUseR forKey:kPrefShotUseR];
+    b.screenshotMode = (b.screenshotMode + 1) % 3;
+    [[NSUserDefaults standardUserDefaults] setInteger:b.screenshotMode forKey:kPrefShotMode];
     [self refreshShortcutLabels];
-    [self showFeedbackText:b.screenshotUseR ? @"📷: Win+Shift+R" : @"📷: Win+Shift+S"];
+    NSArray<NSString *> *msgs = @[@"📷: PrintScreen", @"📷: Win+Shift+S", @"📷: Win+Shift+R"];
+    [self showFeedbackText:msgs[b.screenshotMode]];
+}
+
+- (void)tapKeyboardToggle {
+    [self.haptic impactOccurred];
+    NSInteger res = [[ADInputBridge shared] toggleRemoteKeyboard];
+    if (res == 1) {
+        [self showFeedbackText:@"⌨ Mở bàn phím"];
+    } else if (res == 0) {
+        [self showFeedbackText:@"⌨ Ẩn bàn phím"];
+    } else {
+        [self showFeedbackText:@"Chưa vào phiên"];
+    }
 }
 
 - (void)toggleLayoutMode {
@@ -1788,6 +1895,7 @@ static int gADLastInjectedKeyCode = 0;
 static ADFloatingPanelView *gPanelView = nil;
 static BOOL gPanelPositioned = NO;
 static CGSize gLastWindowSize = {0, 0};
+static CGFloat gKeyboardVisibleHeight = 0.0;
 
 static void ADHSnapPanelInWindow(UIWindow *win, BOOL restoreSaved) {
     if (!gPanelView || !win) return;
@@ -1803,10 +1911,11 @@ static void ADHSnapPanelInWindow(UIWindow *win, BOOL restoreSaved) {
     CGFloat margin = 6.0;
     CGRect f = gPanelView.frame;
 
+    CGFloat effectiveBottom = MAX(safe.bottom, gKeyboardVisibleHeight);
     CGFloat minX = safe.left + margin;
     CGFloat maxX = MAX(minX, bounds.size.width - safe.right - f.size.width - margin);
     CGFloat minY = safe.top + margin;
-    CGFloat maxY = MAX(minY, bounds.size.height - safe.bottom - f.size.height - margin);
+    CGFloat maxY = MAX(minY, bounds.size.height - effectiveBottom - f.size.height - margin);
 
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     CGFloat x = 0;
@@ -1816,11 +1925,13 @@ static void ADHSnapPanelInWindow(UIWindow *win, BOOL restoreSaved) {
         // Mặc định: căn giữa ngang (0.50) và nằm gọn ở dải đen bên dưới màn hình PC (0.90)
         CGFloat xRatio = ([ud objectForKey:kPrefPosXRatio] != nil) ? [ud doubleForKey:kPrefPosXRatio] : 0.50;
         CGFloat yRatio = ([ud objectForKey:kPrefPosYRatio] != nil) ? [ud doubleForKey:kPrefPosYRatio] : 0.90;
+        CGFloat fullMaxY = MAX(minY, bounds.size.height - safe.bottom - f.size.height - margin);
         x = minX + (maxX - minX) * MAX(0.0, MIN(1.0, xRatio));
-        y = minY + (maxY - minY) * MAX(0.0, MIN(1.0, yRatio));
+        y = minY + (fullMaxY - minY) * MAX(0.0, MIN(1.0, yRatio));
+        y = MAX(minY, MIN(maxY, y));
         gPanelPositioned = YES;
     } else {
-        // Giữ nguyên đúng chỗ user vừa thả tay (không ép dính mép trái/phải!), chỉ kẹp gọn trong màn hình
+        // Giữ nguyên đúng chỗ user vừa thả tay (không ép dính mép trái/phải!), tự tránh bàn phím iOS nếu đang mở
         x = MAX(minX, MIN(maxX, f.origin.x));
         y = MAX(minY, MIN(maxY, f.origin.y));
     }
@@ -2147,6 +2258,38 @@ static void ADHConstructor(void) {
                                                            queue:[NSOperationQueue mainQueue]
                                                       usingBlock:^(NSNotification * _Nonnull note) {
             ADHAttachFloatingPanelIfNeeded();
+        }];
+
+        [[NSNotificationCenter defaultCenter] addObserverForName:UIKeyboardWillShowNotification
+                                                          object:nil
+                                                           queue:[NSOperationQueue mainQueue]
+                                                      usingBlock:^(NSNotification * _Nonnull note) {
+            CGRect kbFrame = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+            NSTimeInterval dur = [note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+            if (dur <= 0.0) dur = 0.25;
+            gKeyboardVisibleHeight = kbFrame.size.height;
+            UIWindow *win = (UIWindow *)gPanelView.superview;
+            if ([win isKindOfClass:[UIWindow class]]) {
+                [UIView animateWithDuration:dur animations:^{
+                    ADHSnapPanelInWindow(win, NO);
+                }];
+                [win bringSubviewToFront:gPanelView];
+            }
+        }];
+
+        [[NSNotificationCenter defaultCenter] addObserverForName:UIKeyboardWillHideNotification
+                                                          object:nil
+                                                           queue:[NSOperationQueue mainQueue]
+                                                      usingBlock:^(NSNotification * _Nonnull note) {
+            NSTimeInterval dur = [note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+            if (dur <= 0.0) dur = 0.25;
+            gKeyboardVisibleHeight = 0.0;
+            UIWindow *win = (UIWindow *)gPanelView.superview;
+            if ([win isKindOfClass:[UIWindow class]]) {
+                [UIView animateWithDuration:dur animations:^{
+                    ADHSnapPanelInWindow(win, YES);
+                }];
+            }
         }];
     }
 }
