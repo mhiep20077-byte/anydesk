@@ -970,45 +970,50 @@ static int gADLastInjectedKeyCode = 0;
         ADHKeyProxy *kProxy = [[ADHKeyProxy alloc] init];
         kProxy.keyCode = keyCode;
         kProxy.modifierFlags = modifiers;
-        kProxy.characters = hasMod ? @"" : (input ?: @"");
-        kProxy.charactersIgnoringModifiers = hasMod ? @"" : (input ?: @"");
+        kProxy.characters = input ?: @"";
+        kProxy.charactersIgnoringModifiers = input ?: @"";
 
         @try {
             for (ADHKeyProxy *mp in modProxies) {
                 ((void (*)(id, SEL, id, BOOL, void *))objc_msgSend)(kbHelper, procKeySel, (id)mp, NO, drawingArea);
             }
 
-            int64_t modSettleNs = hasMod ? (int64_t)(0.022 * NSEC_PER_SEC) : 0;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, modSettleNs), dispatch_get_main_queue(), ^{
-                @try {
-                    if (preferRawMain) {
-                        ((void (*)(id, SEL, int, void *, BOOL))objc_msgSend)(kbHelper, injectSel, mappedMainRaw, drawingArea, NO);
-                    } else {
-                        ((void (*)(id, SEL, id, BOOL, void *))objc_msgSend)(kbHelper, procKeySel, (id)kProxy, NO, drawingArea);
-                    }
-                } @catch (NSException *ex) {}
-
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.070 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (preferRawMain) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.022 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                     @try {
-                        if (preferRawMain) {
-                            ((void (*)(id, SEL, int, void *, BOOL))objc_msgSend)(kbHelper, injectSel, mappedMainRaw, drawingArea, YES);
-                        } else {
-                            ((void (*)(id, SEL, id, BOOL, void *))objc_msgSend)(kbHelper, procKeySel, (id)kProxy, YES, drawingArea);
-                        }
+                        ((void (*)(id, SEL, int, void *, BOOL))objc_msgSend)(kbHelper, injectSel, mappedMainRaw, drawingArea, NO);
                     } @catch (NSException *ex) {}
 
-                    int64_t modRelNs = hasMod ? (int64_t)(0.022 * NSEC_PER_SEC) : 0;
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, modRelNs), dispatch_get_main_queue(), ^{
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.070 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                         @try {
-                            for (NSInteger i = (NSInteger)modProxies.count - 1; i >= 0; i--) {
-                                ADHKeyProxy *mp = modProxies[(NSUInteger)i];
-                                ((void (*)(id, SEL, id, BOOL, void *))objc_msgSend)(kbHelper, procKeySel, (id)mp, YES, drawingArea);
-                            }
+                            ((void (*)(id, SEL, int, void *, BOOL))objc_msgSend)(kbHelper, injectSel, mappedMainRaw, drawingArea, YES);
                         } @catch (NSException *ex) {}
-                        if (completion) completion(YES, preferRawMain ? @"Mod+Raw" : @"ProcKey");
+
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.022 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                            @try {
+                                for (NSInteger i = (NSInteger)modProxies.count - 1; i >= 0; i--) {
+                                    ADHKeyProxy *mp = modProxies[(NSUInteger)i];
+                                    ((void (*)(id, SEL, id, BOOL, void *))objc_msgSend)(kbHelper, procKeySel, (id)mp, YES, drawingArea);
+                                }
+                            } @catch (NSException *ex) {}
+                            if (completion) completion(YES, @"Mod+Raw");
+                        });
                     });
                 });
-            });
+            } else {
+                // Giữ đúng luồng v1.1.0 đã xác nhận hoạt động 100% cho Shift+Enter và các phím thường
+                ((void (*)(id, SEL, id, BOOL, void *))objc_msgSend)(kbHelper, procKeySel, (id)kProxy, NO, drawingArea);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.065 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    @try {
+                        ((void (*)(id, SEL, id, BOOL, void *))objc_msgSend)(kbHelper, procKeySel, (id)kProxy, YES, drawingArea);
+                        for (NSInteger i = (NSInteger)modProxies.count - 1; i >= 0; i--) {
+                            ADHKeyProxy *mp = modProxies[(NSUInteger)i];
+                            ((void (*)(id, SEL, id, BOOL, void *))objc_msgSend)(kbHelper, procKeySel, (id)mp, YES, drawingArea);
+                        }
+                    } @catch (NSException *ex) {}
+                    if (completion) completion(YES, @"ProcKey");
+                });
+            }
             return;
         } @catch (NSException *ex) {
             ADHLog(@"[WARN] processKey exception: %@", ex.reason);
@@ -1168,7 +1173,7 @@ static int gADLastInjectedKeyCode = 0;
 }
 
 - (NSString *)dumpRuntimeHierarchy {
-    NSMutableString *out = [NSMutableString stringWithString:@"===== [AnyDeskHelper v1.1.1 Inspector] =====\n"];
+    NSMutableString *out = [NSMutableString stringWithString:@"===== [AnyDeskHelper v1.1.2 Inspector] =====\n"];
     UIWindow *mainWin = [self anyDeskMainWindow];
     UIViewController *topVC = [self topViewControllerFrom:mainWin.rootViewController];
     UIViewController *remoteVC = [self findRemoteDeskRenderVC];
